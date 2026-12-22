@@ -129,11 +129,21 @@ describe("CSP — Phase B3 — source index.html", () => {
     expect(font).not.toMatch(/https?:\/\//);
   });
 
-  it("worker-src includes blob: — the looper worklet is a Blob URL", () => {
+  it("worker-src includes blob:", () => {
     csp = csp || readCspFromHtml(SRC_INDEX);
-    // The looper worklet is registered from `URL.createObjectURL(blob)`;
-    // dropping `blob:` here silently breaks the looper in every build mode.
     expect(directiveOf(csp, "worker-src")).toMatch(/blob:/);
+  });
+
+  it("script-src includes blob: AND data: — AudioWorklet modules load through script-src", () => {
+    csp = csp || readCspFromHtml(SRC_INDEX);
+    // Measured in real Chromium: worklet module fetches are governed by
+    // script-src (not worker-src). `file://` can only register a data: URL
+    // (blob:null is an opaque origin); http(s) and wavecraft:// register
+    // blob:. Dropping either silently disables the looper and KEYLOCK in
+    // that build mode. See src/worklets/registerWorklet.js.
+    const dir = directiveOf(csp, "script-src");
+    expect(dir).toMatch(/blob:/);
+    expect(dir).toMatch(/data:/);
   });
 });
 
@@ -147,5 +157,7 @@ describe("CSP — Phase B3 — vite.config.js canonical string matches source", 
     expect(directiveOf(fromConfig, "form-action")).toMatch(/^'none'$/);
     expect(directiveOf(fromConfig, "script-src")).not.toMatch(/'unsafe-eval'/);
     expect(directiveOf(fromConfig, "worker-src")).toMatch(/blob:/);
+    expect(directiveOf(fromConfig, "script-src")).toMatch(/blob:/);
+    expect(directiveOf(fromConfig, "script-src")).toMatch(/data:/);
   });
 });

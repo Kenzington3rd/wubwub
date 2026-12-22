@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 // also makes the worklet load correctly from `file://`, where the previous
 // `"/worklets/looper-worklet.js"` absolute path resolved to the drive root.
 import looperWorkletSrc from "./worklets/looper-worklet.js?raw";
+import { registerWorkletSource } from "./worklets/registerWorklet.js";
 import useMatchMedia from "./hooks/useMatchMedia.js";
 import Deck from "./components/Deck.jsx";
 import Crossfader from "./components/Crossfader.jsx";
@@ -75,6 +76,8 @@ export default function App() {
   // UI only; the timestamps themselves live in markersRef (in-memory).
   const [markerCount, setMarkerCount] = useState(0);
   const [workletReady, setWorkletReady] = useState(false);
+  // Set when registration fails so the Looper can say so instead of spinning.
+  const [workletError, setWorkletError] = useState(null);
   const [midiEnabled, setMidiEnabled] = useState(false);
   const [midiError, setMidiError] = useState("");
   const [midiInputName, setMidiInputName] = useState("");
@@ -265,23 +268,11 @@ export default function App() {
     // the master compressor with no JS reference).
     if (!workletNodeRef.current && !workletLoadingRef.current) {
       workletLoadingRef.current = (async () => {
-        // Wrap the imported worklet source in a Blob and hand the resulting
-        // object URL to `addModule`. Works in dev, the PWA build, the single
-        // -file build, and from `file://`. The URL is revoked immediately
-        // after registration succeeds — the worklet code has already been
-        // copied into the AudioWorkletGlobalScope by then.
-        let workletUrl = null;
+        // Registration goes through `registerWorkletSource` (blob: or data:
+        // URL depending on the origin — see src/worklets/registerWorklet.js
+        // for the measured matrix; `file://` can only load a data: URL).
         try {
-          try {
-            workletUrl = URL.createObjectURL(
-              new Blob([looperWorkletSrc], { type: "text/javascript" }),
-            );
-            await ctx.audioWorklet.addModule(workletUrl);
-          } finally {
-            if (workletUrl) {
-              try { URL.revokeObjectURL(workletUrl); } catch { /* noop */ }
-            }
-          }
+          await registerWorkletSource(ctx, looperWorkletSrc);
           if (workletNodeRef.current) return; // someone got there first
           const node = new AudioWorkletNode(ctx, "looper-processor", {
             numberOfInputs: 1,
@@ -295,9 +286,11 @@ export default function App() {
           if (!recordTapRef.current) throw new Error("record tap missing");
           recordTapRef.current.connect(node);
           workletNodeRef.current = node;
+          setWorkletError(null);
           setWorkletReady(true);
         } catch (err) {
           console.warn("Looper worklet failed to load — looper disabled.", err);
+          setWorkletError(String(err?.message || err || "unknown error"));
           workletLoadingRef.current = null; // allow retry
         } finally {
           // X7 (R21) — housekeeping: once the IIFE has settled, the promise it
@@ -1329,6 +1322,7 @@ export default function App() {
           outputNodeRef={masterCompressorRef}
           recordTapRef={recordTapRef}
           workletReady={workletReady}
+          workletError={workletError}
           effectiveBpmRef={effectiveBpmRef}
         />
 

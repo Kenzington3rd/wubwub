@@ -17,6 +17,7 @@ import { buildDeckChain, disconnectChain } from "../audio/chain.js";
 // W3.1 — KEYLOCK time-stretch worklet. Same delivery contract as the looper
 // worklet: `?raw` source, Blob-URL registration, never a static path.
 import stretchWorkletSrc from "../worklets/stretch-worklet.js?raw";
+import { registerWorkletSource } from "../worklets/registerWorklet.js";
 import { encodeWav, sliceBuffer } from "../audio/wavEncode.js";
 import { renderIsolated } from "../audio/isolationRender.js";
 import { downloadBlob } from "../audio/recorder.js";
@@ -60,18 +61,12 @@ function ensureStretchModule(ctx) {
     stretchModulePromises.set(
       ctx,
       (async () => {
-        let url = null;
         try {
-          url = URL.createObjectURL(
-            new Blob([stretchWorkletSrc], { type: "text/javascript" })
-          );
-          await ctx.audioWorklet.addModule(url);
+          await registerWorkletSource(ctx, stretchWorkletSrc);
           return true;
         } catch (err) {
           console.warn("Stretch worklet failed to load — KEYLOCK unavailable.", err);
           return false;
-        } finally {
-          if (url) { try { URL.revokeObjectURL(url); } catch {} }
         }
       })()
     );
