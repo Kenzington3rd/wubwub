@@ -218,7 +218,7 @@ remix, drops, or tags — entirely on your device.
 3. **PREVIEW** the take, then send it: **→ A / → B / → C** puts it on a deck
    (where you can speed it up, EQ it, and mix it like any track), **→ CRATE**
    shelves it, **→ PAD** assigns it to a sample pad for one-shot triggering.
-   The panel confirms each send ("Sent to deck B", "Sent to sample pad 3").
+   The panel confirms each send ("Loaded on deck B", "Sent to sample pad 3").
 4. **MONITOR** (optional) lets you hear the mic through the output —
    headphones strongly recommended; open speakers will feed back. Monitored
    mic and previews go into the mix recorder (both Clean and Radio) and into
