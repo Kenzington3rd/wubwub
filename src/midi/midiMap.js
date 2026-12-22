@@ -155,10 +155,17 @@ function domainFor(targetId) {
   return TARGET_DOMAIN[targetId] || { min: 0, max: 1 };
 }
 
+// Filter cutoff is perceived logarithmically — a MIDI knob mapped linearly
+// over 60–20 000 Hz spends 90% of its travel above 2 kHz. Log targets map
+// the CC exponentially so the musical range is under the hand, matching
+// the on-screen FLT slider.
+const LOG_TARGET = /\.filterFreq$/;
+
 // Map a CC value (0-127) into the target parameter's natural domain.
 export function mapCcToValue(cc127, targetId) {
   const norm = Math.max(0, Math.min(1, cc127 / 127));
   const { min, max } = domainFor(targetId);
+  if (LOG_TARGET.test(targetId) && min > 0) return min * Math.pow(max / min, norm);
   return min + norm * (max - min);
 }
 
@@ -169,6 +176,12 @@ export function mapCcToValue(cc127, targetId) {
 // target's natural domain.
 export function applyRelative(current, delta, targetId) {
   const { min, max } = domainFor(targetId);
+  if (LOG_TARGET.test(targetId) && min > 0) {
+    // Same 1/127-of-range step, taken in the log domain.
+    const pos = Math.log(Math.max(min, Math.min(max, current)) / min) / Math.log(max / min);
+    const next = min * Math.pow(max / min, Math.max(0, Math.min(1, pos + delta / 127)));
+    return Math.max(min, Math.min(max, next));
+  }
   const span = max - min;
   const next = current + (delta / 127) * span;
   return Math.max(min, Math.min(max, next));

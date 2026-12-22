@@ -116,7 +116,16 @@ input[type="range"]::-moz-range-thumb {
     width: 100% !important;
     min-height: 56px;
     justify-content: center;
-    padding: 4px 8px !important;
+    padding: 8px 10px !important;
+    /* Stay reachable: while the deck stack is on screen the fader pins to
+       the bottom edge instead of sitting lost between two very tall decks. */
+    position: sticky;
+    bottom: 0;
+    z-index: 5;
+    background: rgba(7, 10, 20, 0.92);
+    backdrop-filter: blur(8px);
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px 10px 0 0;
   }
   .wc-crossfader-column .wc-crossfader-slider {
     flex: 1;

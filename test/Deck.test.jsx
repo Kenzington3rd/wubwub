@@ -251,8 +251,10 @@ describe("Deck — integration tests across many user stories", () => {
 
     // Exactly one wobble oscillator was created — the guard held.
     expect(before).toHaveLength(1);
-    // The button is disabled while the drop is active (re-entry blocked).
-    expect(bassDrop).toBeDisabled();
+    // The button reports inert while the drop is active (re-entry blocked)
+    // but stays enabled, so keyboard focus never drops to <body> (WC-COVER).
+    expect(bassDrop).not.toBeDisabled();
+    expect(bassDrop.getAttribute("aria-disabled")).toBe("true");
   });
 
   it("@us US34: the wobble preset hands the LPF back to the user's cutoff with a glide, not a jump", async () => {
@@ -1202,8 +1204,9 @@ describe("Deck — integration tests across many user stories", () => {
     const filterSlider = screen.getByRole("slider", {
       name: /filter frequency/i,
     });
+    // The FLT input is logarithmic: it runs 0–1 internally (0.8 ≈ 6.3 kHz).
     await act(async () => {
-      fireEvent.change(filterSlider, { target: { value: "8000" } });
+      fireEvent.change(filterSlider, { target: { value: "0.8" } });
     });
 
     const after = filter.frequency.scheduledValues.slice(before);

@@ -282,7 +282,7 @@ export default function Looper({
           style={{ fontSize: 10, color: workletError ? "#f87171" : "#8892b0" }}
         >
           {workletReady
-            ? "Captures the mix pre-limiter, sized from bars × BPM when you press Capture"
+            ? "Captures the mix pre-limiter, sized from bars × the playing deck's tempo when you press Capture"
             : workletError
               ? "Looper unavailable — this browser could not start the audio worklet. Try Chrome, Edge or the desktop app."
               : "Initializing audio worklet…"}

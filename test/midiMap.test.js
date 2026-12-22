@@ -357,12 +357,23 @@ describe("applyRelative — US39 (bug C3)", () => {
     expect(applyRelative(0.01, -64, "crossfade")).toBe(0);
   });
 
-  it("@us US39: respects the filterFreq 60–20000 span", () => {
-    // A +1 tick scales by (20000-60)/127 ≈ 157 Hz.
-    expect(applyRelative(10000, 1, "deckA.filterFreq")).toBeCloseTo(
-      10000 + (20000 - 60) / 127,
-      3
-    );
+  it("@us US39: respects the filterFreq 60–20000 span (log domain)", () => {
+    // Filter steps are taken in the log domain: +1 tick multiplies by
+    // (20000/60)^(1/127) ≈ 1.047, so one tick at 10 kHz is ~468 Hz and at
+    // 100 Hz is ~5 Hz — the musical range gets fine control.
+    const ratio = Math.pow(20000 / 60, 1 / 127);
+    expect(applyRelative(10000, 1, "deckA.filterFreq")).toBeCloseTo(10000 * ratio, 3);
+    expect(applyRelative(100, 1, "deckA.filterFreq")).toBeCloseTo(100 * ratio, 3);
+    expect(applyRelative(20000, 5, "deckA.filterFreq")).toBe(20000);
+    expect(applyRelative(60, -5, "deckA.filterFreq")).toBe(60);
+  });
+
+  it("filterFreq CC mapping is logarithmic: CC 64 lands near 1.1 kHz, not 10 kHz", () => {
+    const mid = mapCcToValue(64, "deckA.filterFreq");
+    expect(mid).toBeGreaterThan(900);
+    expect(mid).toBeLessThan(1300);
+    // Linear targets are untouched.
+    expect(mapCcToValue(64, "deckA.speed")).toBeCloseTo(0.5 + (64 / 127) * 1.5, 6);
   });
 });
 

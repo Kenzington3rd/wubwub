@@ -42,6 +42,10 @@ export function micCapability() {
 export default function VoxRecorder({
   audioCtxRef,
   masterCompressorRef,
+  // W1.7 — the pre-limiter record tap. Monitor and preview fan into it too,
+  // so a "Clean" recording and a looper capture hear the voice (the docs
+  // promise VOX is part of the mix).
+  recordTapRef,
   ensureMasterCtx,
   onSendToDeck, // (deckId, audioBuffer, name)
   onSendToCrate, // (audioBuffer, name)
@@ -52,10 +56,29 @@ export default function VoxRecorder({
   const [recording, setRecording] = useState(false);
   const [monitoring, setMonitoring] = useState(false);
   const [take, setTake] = useState(null); // { name, seconds }
+  // Visible confirmation after a send ("Sent to deck B") — the take stays in
+  // the panel, so nothing else tells the DJ it landed.
+  const [notice, setNotice] = useState("");
+  const noticeTimerRef = useRef(null);
+  const flashNotice = useCallback((text) => {
+    setNotice(text);
+    clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = setTimeout(() => setNotice(""), 2500);
+  }, []);
+  useEffect(() => () => clearTimeout(noticeTimerRef.current), []);
   const [takeCount, setTakeCount] = useState(0);
   const [error, setError] = useState("");
   const [padIndex, setPadIndex] = useState(0);
   const [previewing, setPreviewing] = useState(false);
+  // Seconds elapsed in the current take — "recording…" alone gives no sense
+  // of how long you've been talking.
+  const [recSeconds, setRecSeconds] = useState(0);
+  useEffect(() => {
+    if (!recording) { setRecSeconds(0); return; }
+    const t0 = Date.now();
+    const id = setInterval(() => setRecSeconds((Date.now() - t0) / 1000), 250);
+    return () => clearInterval(id);
+  }, [recording]);
 
   const streamRef = useRef(null);
   const recorderRef = useRef(null);
@@ -92,12 +115,17 @@ export default function VoxRecorder({
   }, []);
 
   // ── ARM / DISARM ──
+  const armingRef = useRef(false);
   const onArm = useCallback(async () => {
+    // A second click while the permission prompt is up would open a second
+    // stream that nothing ever stops (the mic light stays on after DISARM).
+    if (armingRef.current || streamRef.current) return;
+    armingRef.current = true;
     setError("");
     try {
       await ensureMasterCtx?.();
       const stream = await navigator.mediaDevices.getUserMedia(MIC_CONSTRAINTS);
-      if (!mountedRef.current) {
+      if (!mountedRef.current || streamRef.current) {
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
@@ -110,6 +138,8 @@ export default function VoxRecorder({
           ? "Mic permission was denied. Allow microphone access and try again."
           : "Couldn't open a microphone. Check that one is connected and allowed."
       );
+    } finally {
+      armingRef.current = false;
     }
   }, [ensureMasterCtx]);
 
@@ -137,6 +167,7 @@ export default function VoxRecorder({
     gain.gain.value = 0.9;
     source.connect(gain);
     gain.connect(out);
+    if (recordTapRef?.current) gain.connect(recordTapRef.current);
     monitorNodesRef.current = { source, gain };
     setMonitoring(true);
   }, [armed, monitoring, ensureMasterCtx, masterCompressorRef, stopMonitor]);
@@ -205,6 +236,7 @@ export default function VoxRecorder({
     const src = ctx.createBufferSource();
     src.buffer = buf;
     src.connect(out);
+    if (recordTapRef?.current) src.connect(recordTapRef.current);
     src.onended = () => {
       try { src.disconnect(); } catch {}
       if (previewSourceRef.current === src) {
@@ -223,11 +255,18 @@ export default function VoxRecorder({
       const buf = takeBufferRef.current;
       if (!buf || !take) return;
       stopPreview();
-      if (where === "crate") onSendToCrate?.(buf, take.name);
-      else if (where === "pad") onSendToPad?.(padIndex, buf, take.name);
-      else onSendToDeck?.(where, buf, take.name);
+      if (where === "crate") {
+        onSendToCrate?.(buf, take.name);
+        flashNotice("Sent to the crate");
+      } else if (where === "pad") {
+        onSendToPad?.(padIndex, buf, take.name);
+        flashNotice(`Sent to sample pad ${padIndex + 1}`);
+      } else {
+        onSendToDeck?.(where, buf, take.name);
+        flashNotice(`Loaded on deck ${where}`);
+      }
     },
-    [take, padIndex, onSendToCrate, onSendToPad, onSendToDeck, stopPreview]
+    [take, padIndex, onSendToCrate, onSendToPad, onSendToDeck, stopPreview, flashNotice]
   );
 
   const onDiscard = useCallback(() => {
@@ -338,8 +377,12 @@ export default function VoxRecorder({
                 >
                   DISARM
                 </button>
-                <span style={{ fontSize: 9, color: recording ? DANGER : NEUTRAL }}>
-                  {recording ? "recording…" : monitoring ? "mic live — monitor on (watch for feedback)" : "mic live"}
+                <span
+                  style={{ fontSize: recording ? 11 : 9, color: recording ? DANGER : NEUTRAL, fontVariantNumeric: "tabular-nums", fontWeight: recording ? 700 : 400 }}
+                >
+                  {recording
+                    ? `● REC ${Math.floor(recSeconds / 60)}:${String(Math.floor(recSeconds % 60)).padStart(2, "0")}`
+                    : monitoring ? "mic live — monitor on (watch for feedback)" : "mic live"}
                 </span>
               </>
             )}
@@ -360,6 +403,11 @@ export default function VoxRecorder({
               <span style={{ fontSize: 11, color: "#ccd6f6", fontWeight: 600 }}>
                 {take.name} · {take.seconds.toFixed(1)}s
               </span>
+              {notice && (
+                <span role="status" style={{ fontSize: 10, color: PANEL_ACCENT }}>
+                  {notice}
+                </span>
+              )}
               <button type="button" onClick={onPreview} aria-pressed={previewing} aria-label="Preview the take" style={btn(previewing)}>
                 {previewing ? "■ STOP" : "▶ PREVIEW"}
               </button>

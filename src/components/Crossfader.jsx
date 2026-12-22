@@ -60,6 +60,7 @@ export default function Crossfader({
           step={0.01}
           vertical={!isMobile}
           height={200}
+          resetValue={0.5}
           color={NEUTRAL}
           ariaLabel="Crossfade A to B"
           className="wc-crossfader-slider"

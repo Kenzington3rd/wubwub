@@ -22,6 +22,53 @@ import { useCallback, useEffect, useRef } from "react";
 // enough that a few presses cover a phrase.
 const SEEK_STEP_SECONDS = 5;
 
+// Track overview: how many columns of min/max peaks to pre-compute per
+// loaded buffer. One pass over the samples, done once per track (cached on
+// the buffer), so a 6-minute stereo file costs ~20 ms at load and nothing
+// per frame.
+const OVERVIEW_COLUMNS = 1024;
+const overviewCache = new WeakMap();
+
+/**
+ * Min/max peak envelope of an AudioBuffer, mixed down across channels.
+ * Returns { mins, maxs } Float32Arrays of OVERVIEW_COLUMNS, or null.
+ * Exported for tests.
+ */
+export function computeOverview(buffer) {
+  if (!buffer || typeof buffer.getChannelData !== "function" || !buffer.length) return null;
+  const cached = overviewCache.get(buffer);
+  if (cached) return cached;
+  const cols = OVERVIEW_COLUMNS;
+  const mins = new Float32Array(cols);
+  const maxs = new Float32Array(cols);
+  const channels = Math.max(1, buffer.numberOfChannels || 1);
+  const n = buffer.length;
+  const per = n / cols;
+  for (let ch = 0; ch < channels; ch++) {
+    let data;
+    try { data = buffer.getChannelData(ch); } catch { continue; }
+    if (!data || !data.length) continue;
+    for (let c = 0; c < cols; c++) {
+      const start = Math.floor(c * per);
+      const end = Math.min(n, Math.max(start + 1, Math.floor((c + 1) * per)));
+      let lo = Infinity, hi = -Infinity;
+      for (let i = start; i < end; i++) {
+        const v = data[i];
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+      if (lo === Infinity) { lo = 0; hi = 0; }
+      // Across channels keep the widest excursion (a mixdown would hide a
+      // hard-panned hit).
+      if (ch === 0) { mins[c] = lo; maxs[c] = hi; }
+      else { if (lo < mins[c]) mins[c] = lo; if (hi > maxs[c]) maxs[c] = hi; }
+    }
+  }
+  const out = { mins, maxs };
+  overviewCache.set(buffer, out);
+  return out;
+}
+
 export default function WaveformCanvas({
   chainRef,
   color,
@@ -32,6 +79,11 @@ export default function WaveformCanvas({
   // W3.6 — optional bite region ({ in, out } seconds, or nulls). Drawn as a
   // translucent band under the cue markers.
   biteRegionRef,
+  // The deck's decoded AudioBuffer (ref). When present the canvas draws a
+  // static peak overview of the WHOLE track under the live scope, so the
+  // DJ can see where the drop is before seeking or dropping a cue — a
+  // scope alone showed nothing while paused and gave no sense of place.
+  bufferRef,
   onSeek,
   ariaLabel,
 }) {
@@ -107,16 +159,50 @@ export default function WaveformCanvas({
       const W = cssSizeRef.current.w;
       const H = cssSizeRef.current.h;
 
+      const overview = computeOverview(bufferRef?.current);
+
+      // Static track overview: dim for what is still to come, bright for
+      // what has already played — the playhead splits them.
+      const drawOverview = () => {
+        if (!overview) return;
+        const { mins, maxs } = overview;
+        const cols = mins.length;
+        const mid = H / 2;
+        const amp = H * 0.42;
+        const playedX = duration > 0 ? (currentTime / duration) * W : 0;
+        const colW = W / cols;
+        const paint = (from, to, fill) => {
+          if (to <= from) return;
+          ctx2d.fillStyle = fill;
+          ctx2d.beginPath();
+          const c0 = Math.max(0, Math.floor((from / W) * cols));
+          const c1 = Math.min(cols, Math.ceil((to / W) * cols));
+          for (let c = c0; c < c1; c++) {
+            const x = c * colW;
+            const top = mid - Math.max(0.5, maxs[c] * amp);
+            const bot = mid - Math.min(-0.5, mins[c] * amp);
+            ctx2d.rect(x, top, Math.max(1, colW), bot - top);
+          }
+          ctx2d.fill();
+        };
+        paint(0, playedX, color + "b0");
+        paint(playedX, W, color + "3c");
+      };
+
       if (!analyser) {
         ctx2d.clearRect(0, 0, W, H);
         ctx2d.fillStyle = "rgba(7,10,20,0.85)";
         ctx2d.fillRect(0, 0, W, H);
-        ctx2d.strokeStyle = color + "44";
-        ctx2d.lineWidth = 1;
-        ctx2d.beginPath();
-        ctx2d.moveTo(0, H / 2);
-        ctx2d.lineTo(W, H / 2);
-        ctx2d.stroke();
+        if (overview) {
+          drawOverview();
+        } else {
+          ctx2d.strokeStyle = color + "44";
+          ctx2d.lineWidth = 1;
+          ctx2d.beginPath();
+          ctx2d.moveTo(0, H / 2);
+          ctx2d.lineTo(W, H / 2);
+          ctx2d.stroke();
+        }
         return;
       }
 
@@ -127,13 +213,21 @@ export default function WaveformCanvas({
       }
       analyser.getByteTimeDomainData(timeData);
 
-      ctx2d.fillStyle = "rgba(7,10,20,0.25)";
-      ctx2d.fillRect(0, 0, W, H);
+      if (overview) {
+        // With an overview underneath, repaint fully each frame (no trail —
+        // it would smear the static shape).
+        ctx2d.fillStyle = "rgba(7,10,20,0.9)";
+        ctx2d.fillRect(0, 0, W, H);
+        drawOverview();
+      } else {
+        ctx2d.fillStyle = "rgba(7,10,20,0.25)";
+        ctx2d.fillRect(0, 0, W, H);
+      }
 
       ctx2d.shadowColor = color;
-      ctx2d.shadowBlur = 12;
-      ctx2d.lineWidth = 2;
-      ctx2d.strokeStyle = color;
+      ctx2d.shadowBlur = overview ? 6 : 12;
+      ctx2d.lineWidth = overview ? 1.25 : 2;
+      ctx2d.strokeStyle = overview ? color + "cc" : color;
       ctx2d.beginPath();
       const sliceW = W / bufLen;
       let x = 0;
@@ -154,9 +248,9 @@ export default function WaveformCanvas({
       for (let i = 0; i < barCount; i++) {
         const idx = Math.floor((i / barCount) * bufLen);
         const val = freqData[idx] / 255;
-        const barH = val * H * 0.4;
+        const barH = val * H * (overview ? 0.3 : 0.4);
         const grad = ctx2d.createLinearGradient(0, H, 0, H - barH);
-        grad.addColorStop(0, color + "cc");
+        grad.addColorStop(0, color + (overview ? "88" : "cc"));
         grad.addColorStop(1, color + "11");
         ctx2d.fillStyle = grad;
         ctx2d.fillRect(i * (barW + 1), H - barH, barW, barH);
@@ -203,7 +297,7 @@ export default function WaveformCanvas({
       // Playhead — dashed so it doesn't get confused with cue lines
       if (duration > 0) {
         const px = (currentTime / duration) * W;
-        ctx2d.strokeStyle = color + "cc";
+        ctx2d.strokeStyle = overview ? "#ffffffdd" : color + "cc";
         ctx2d.lineWidth = 1.5;
         ctx2d.setLineDash([3, 3]);
         ctx2d.beginPath();
@@ -218,7 +312,7 @@ export default function WaveformCanvas({
       cancelAnimationFrame(animRef.current);
       if (ro) ro.disconnect();
     };
-  }, [chainRef, color, currentTimeRef, durationRef, cuesRef]);
+  }, [chainRef, color, currentTimeRef, durationRef, cuesRef, bufferRef]);
 
   const handlePointer = useCallback(
     (e) => {
@@ -315,7 +409,9 @@ export default function WaveformCanvas({
           ? `1px dashed ${color}aa`
           : `1px solid ${color}33`,
         cursor: onSeek ? "crosshair" : "default",
-        touchAction: "none",
+        // A tap seeks; a vertical swipe must still scroll the page on a
+        // phone (`none` hijacked every swipe that started on a waveform).
+        touchAction: "pan-y",
       }}
     />
   );
