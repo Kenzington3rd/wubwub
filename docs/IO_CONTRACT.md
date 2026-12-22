@@ -183,7 +183,7 @@ Verified by `Grep` over `src/`: no `window.location.search`, no `URLSearchParams
 |---|---|---|
 | B1 | PWA manifest + sw.js + registerSW.js + icons exist on disk and validate | `test/build.test.js` |
 | B2 | Single-file build has zero external scripts/styles; fonts inlined as data: URIs; CSP meta still present | `test/build-single.test.js` |
-| B3 | CSP forbids `connect-src` external, `frame-src 'none'`, `object-src 'none'`, `base-uri 'self'`, no `'unsafe-eval'` | `test/csp.test.js` |
+| B3 | CSP forbids `connect-src` external, `frame-src 'none'`, `object-src 'none'`, `base-uri 'self'`, no `'unsafe-eval'`; `script-src` keeps `blob:` **and** `data:` so `audioWorklet.addModule` can load the in-memory worklet URLs (`blob:` on http(s) / `wavecraft://`, `data:` on `file://`) — pinned in both `index.html` and `vite.config.js#CSP_CONTENT` | `test/csp.test.js` |
 | B4 | Master compressor configured with limiter-class params (threshold, ratio, knee, attack, release) | `test/limiter.test.jsx` |
 | B5 | Adversarial MIDI cases (1-byte, pitch bend, channel pressure, sysex injection, all 16 channels, mid-stream disconnect, learn-mode stuck-on key) | extended in `test/midiMap.test.js` |
 | B6 | `:focus-visible` rule present in `src/index.css` with correct color token | `test/focus-rings.test.js` |

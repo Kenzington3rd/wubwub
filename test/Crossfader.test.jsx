@@ -37,8 +37,10 @@ describe("Crossfader — US7, US35, US17", () => {
       <Crossfader value={0.5} onChange={() => {}} isMobile={true} curve="equal-power" onCurveChange={() => {}} />
     );
     const slider = screen.getByRole("slider");
-    // In mobile (horizontal) mode the slider uses default width sizing.
-    expect(slider.style.height).toBe("6px");
+    // In mobile (horizontal) mode the slider is a horizontal strip with a
+    // 28px touch-friendly hit area, not a vertical column.
+    expect(slider.style.height).toBe("28px");
+    expect(slider.style.writingMode).not.toBe("vertical-lr");
   });
 
   it("@us US7: changing the fader fires onChange with normalized value", () => {

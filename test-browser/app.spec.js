@@ -77,6 +77,46 @@ test.describe("real browser — the app actually boots", () => {
   });
 });
 
+test.describe("real browser — AudioWorklets register from file://", () => {
+  // Both worklets are registered from in-memory sources. Which URL kind a
+  // browser accepts depends on the origin (blob:null from file:// is refused;
+  // data: needs `script-src data:`), and a failure is logged as a warning, so
+  // the "no console errors" test above never saw it. These prove the shipped
+  // artifact actually reaches the worklet-dependent features.
+  test("the looper worklet loads and Capture becomes enabled", async ({ page, appErrors }) => {
+    // The master context (and with it the looper worklet) is built on first
+    // user gesture — loading a track is one.
+    await loadFixture(page, "A", { ...kickLoop({ bpm: 128, bars: 2 }), name: "kick.wav" });
+    await expect(page.getByRole("button", { name: /click to replace \(Deck A\)/i })).toBeVisible({ timeout: 15000 });
+    const capture = page.getByRole("button", { name: /Capture/i }).first();
+    await expect(capture, "looper worklet never became ready").toBeEnabled({ timeout: 15000 });
+    await expect(page.getByText(/Initializing audio worklet/)).toHaveCount(0);
+    await expect(page.getByText(/Looper unavailable/)).toHaveCount(0);
+    expect(appErrors, `console: ${JSON.stringify(appErrors)}`).toEqual([]);
+  });
+
+  test("KEYLOCK engages and stays engaged (the stretch worklet registered)", async ({ page, appErrors }) => {
+    await loadFixture(page, "A", { ...kickLoop({ bpm: 128, bars: 2 }), name: "kick.wav" });
+    await expect(page.getByRole("button", { name: /click to replace \(Deck A\)/i })).toBeVisible({ timeout: 15000 });
+    const keylock = page.getByRole("button", { name: "Set deck A playback mode to keylock" });
+    await keylock.click();
+    await page.getByRole("button", { name: "Play deck A" }).click();
+    await page.waitForTimeout(1500);
+    // On a failed registration the deck reverts the mode to VARI.
+    await expect(keylock, "KEYLOCK reverted to VARI — stretch worklet did not register").toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator('button[aria-label="Play deck A"][aria-pressed="true"]')).toBeVisible();
+    const lit = await page.evaluate(() => {
+      const c = document.querySelector("canvas");
+      const px = c.getContext("2d").getImageData(0, 0, c.width, Math.min(c.height, 80)).data;
+      let n = 0;
+      for (let i = 0; i < px.length; i += 4) if (px[i] + px[i + 1] + px[i + 2] > 60) n++;
+      return n;
+    });
+    expect(lit, "no signal reaching the analyser in KEYLOCK").toBeGreaterThan(500);
+    expect(appErrors, `console: ${JSON.stringify(appErrors)}`).toEqual([]);
+  });
+});
+
 test.describe("real browser — real audio decodes and plays", () => {
   test("a real WAV decodes to the exact expected duration", async ({ page }) => {
     const fx = kickLoop({ bpm: 128, bars: 8 });

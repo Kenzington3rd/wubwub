@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 // also makes the worklet load correctly from `file://`, where the previous
 // `"/worklets/looper-worklet.js"` absolute path resolved to the drive root.
 import looperWorkletSrc from "./worklets/looper-worklet.js?raw";
+import { registerWorkletSource } from "./worklets/registerWorklet.js";
 import useMatchMedia from "./hooks/useMatchMedia.js";
 import Deck from "./components/Deck.jsx";
 import Crossfader from "./components/Crossfader.jsx";
@@ -32,6 +33,8 @@ import {
   MIDI_SUPPORTED,
 } from "./midi/midiMap.js";
 import { serializeSettings } from "./settings.js";
+import { detectBpm } from "./audio/bpmDetect.js";
+import { detectKey } from "./audio/keyDetect.js";
 import { SAMPLE_PAD_KEYS } from "./data.js";
 
 const DEFAULT_DECK_A_COLOR = "#00f5d4";
@@ -75,6 +78,8 @@ export default function App() {
   // UI only; the timestamps themselves live in markersRef (in-memory).
   const [markerCount, setMarkerCount] = useState(0);
   const [workletReady, setWorkletReady] = useState(false);
+  // Set when registration fails so the Looper can say so instead of spinning.
+  const [workletError, setWorkletError] = useState(null);
   const [midiEnabled, setMidiEnabled] = useState(false);
   const [midiError, setMidiError] = useState("");
   const [midiInputName, setMidiInputName] = useState("");
@@ -242,12 +247,16 @@ export default function App() {
       recordTapRef.current = ctx.createGain();
       recordTapRef.current.gain.value = 1;
 
-      // W1.7 — clip meter analyser on the master output. Reads peak sample
-      // level for the clip indicator. fftSize kept small — peak detection
-      // doesn't need resolution.
+      // W1.7 — clip meter. Reads peak sample level for the clip indicator.
+      // It listens on the PRE-limiter sum (the record tap): that is where a
+      // hot gain stage actually overshoots. After the limiter and the 0.65
+      // trim the meter could never light, which told the DJ nothing. fftSize
+      // kept small — peak detection doesn't need resolution. The analyser
+      // has no output connection, so the tap still never reaches the
+      // destination.
       const clipAnalyser = ctx.createAnalyser();
       clipAnalyser.fftSize = 1024;
-      gain.connect(clipAnalyser);
+      recordTapRef.current.connect(clipAnalyser);
       clipAnalyserRef.current = clipAnalyser;
     }
 
@@ -265,23 +274,11 @@ export default function App() {
     // the master compressor with no JS reference).
     if (!workletNodeRef.current && !workletLoadingRef.current) {
       workletLoadingRef.current = (async () => {
-        // Wrap the imported worklet source in a Blob and hand the resulting
-        // object URL to `addModule`. Works in dev, the PWA build, the single
-        // -file build, and from `file://`. The URL is revoked immediately
-        // after registration succeeds — the worklet code has already been
-        // copied into the AudioWorkletGlobalScope by then.
-        let workletUrl = null;
+        // Registration goes through `registerWorkletSource` (blob: or data:
+        // URL depending on the origin — see src/worklets/registerWorklet.js
+        // for the measured matrix; `file://` can only load a data: URL).
         try {
-          try {
-            workletUrl = URL.createObjectURL(
-              new Blob([looperWorkletSrc], { type: "text/javascript" }),
-            );
-            await ctx.audioWorklet.addModule(workletUrl);
-          } finally {
-            if (workletUrl) {
-              try { URL.revokeObjectURL(workletUrl); } catch { /* noop */ }
-            }
-          }
+          await registerWorkletSource(ctx, looperWorkletSrc);
           if (workletNodeRef.current) return; // someone got there first
           const node = new AudioWorkletNode(ctx, "looper-processor", {
             numberOfInputs: 1,
@@ -295,9 +292,11 @@ export default function App() {
           if (!recordTapRef.current) throw new Error("record tap missing");
           recordTapRef.current.connect(node);
           workletNodeRef.current = node;
+          setWorkletError(null);
           setWorkletReady(true);
         } catch (err) {
           console.warn("Looper worklet failed to load — looper disabled.", err);
+          setWorkletError(String(err?.message || err || "unknown error"));
           workletLoadingRef.current = null; // allow retry
         } finally {
           // X7 (R21) — housekeeping: once the IIFE has settled, the promise it
@@ -386,18 +385,6 @@ export default function App() {
     if (typeof MediaRecorder === "undefined") setRecordSupported(false);
   }, []);
 
-  // ── Track effective BPM for looper ──
-  useEffect(() => {
-    const tick = () => {
-      const a = deckARef.current?.getEffectiveBpm?.() ?? 128;
-      const b = deckBRef.current?.getEffectiveBpm?.() ?? 128;
-      const c = deckCRef.current?.getEffectiveBpm?.() ?? 128;
-      effectiveBpmRef.current = (a + b + c) / 3;
-    };
-    const id = setInterval(tick, 750);
-    return () => clearInterval(id);
-  }, []);
-
   // ── Deck ref lookup (W3.8 — three decks, keyed by id) ──
   const deckRefFor = useCallback(
     (id) => (id === "A" ? deckARef : id === "B" ? deckBRef : id === "C" ? deckCRef : null),
@@ -449,23 +436,58 @@ export default function App() {
   const deckGainsRef = useRef({ A: 1, B: 0, C: 1 });
   useEffect(() => { deckGainsRef.current = deckGains; }, [deckGains]);
 
-  const syncSourceFor = useCallback((id) => {
-    const others = ["A", "B", "C"].filter((d) => d !== id);
-    const playing = others.filter((d) => deckRefFor(d)?.current?.isPlaying?.());
+  // The deck whose tempo "leads": the dominant PLAYING deck (highest assign-
+  // side gain), else any LOADED deck, else null. `exclude` leaves one deck out
+  // (the deck being synced). Shared by SYNC and the looper's capture tempo.
+  const dominantDeck = useCallback((exclude = null) => {
+    const ids = ["A", "B", "C"].filter((d) => d !== exclude);
+    const playing = ids.filter((d) => deckRefFor(d)?.current?.isPlaying?.());
     if (playing.length > 0) {
       playing.sort(
         (d1, d2) => (deckGainsRef.current[d2] ?? 0) - (deckGainsRef.current[d1] ?? 0)
       );
       return playing[0];
     }
-    return others.find((d) => deckRefFor(d)?.current?.isReady?.()) ?? others[0];
+    return ids.find((d) => deckRefFor(d)?.current?.isReady?.()) ?? null;
   }, [deckRefFor]);
+  const dominantDeckRef = useRef(dominantDeck);
+  useEffect(() => { dominantDeckRef.current = dominantDeck; }, [dominantDeck]);
+
+  // ── Track effective BPM for looper ──
+  // The looper sizes a capture from THIS tempo, so it must be the tempo that
+  // is actually playing: the dominant playing deck (highest crossfader-side
+  // gain), else any loaded deck, else the default. Averaging all three —
+  // with empty decks counting as 128 — made every "4 bar" capture the wrong
+  // length the moment one track wasn't at 128.
+  useEffect(() => {
+    const tick = () => {
+      const src = dominantDeckRef.current();
+      const bpm = src ? deckRefFor(src)?.current?.getEffectiveBpm?.() : null;
+      effectiveBpmRef.current = Number.isFinite(bpm) && bpm > 0 ? bpm : 128;
+    };
+    tick();
+    const id = setInterval(tick, 250);
+    return () => clearInterval(id);
+  }, [deckRefFor]);
+
+  const syncSourceFor = useCallback((id) => dominantDeck(id), [dominantDeck]);
 
   const onSyncDeck = useCallback((id) => {
     const source = syncSourceFor(id);
-    const sourceBpm = deckRefFor(source)?.current?.getBpm?.();
+    if (!source) return; // nothing loaded to sync to — never a phantom 128
+    const sourceBpm = deckRefFor(source)?.current?.getEffectiveBpm?.();
     deckRefFor(id)?.current?.syncTo?.(sourceBpm);
   }, [syncSourceFor, deckRefFor]);
+
+  // A reload / tab close mid-recording would silently discard the take.
+  // The browser's own "leave site?" dialog is the one guard that cannot be
+  // bypassed by a stray keystroke; it only arms while recording.
+  useEffect(() => {
+    if (!isRecording) return;
+    const guard = (e) => { e.preventDefault(); e.returnValue = ""; };
+    window.addEventListener("beforeunload", guard);
+    return () => window.removeEventListener("beforeunload", guard);
+  }, [isRecording]);
 
   // Stable handle so the empty-dep keyboard effect can reach the live sync
   // logic without re-binding its window listener.
@@ -496,11 +518,37 @@ export default function App() {
       nudgeHoldRef.current = {};
     };
 
+    // How did the focused control get focus — a click / drag, or Tab? A
+    // pointer-focused control must not swallow the global shortcuts (a DJ
+    // who just dragged a fader expects Space to still be Play), while a
+    // Tab-focused one keeps every key (Space activates THAT button). The
+    // browser's `:focus-visible` can't answer this for range inputs (Chromium
+    // always flags them), so the modality is tracked directly: the last
+    // pointerdown or Tab press wins.
+    let modality = "pointer";
+    const onPointerDownAny = () => { modality = "pointer"; };
+    const onKeyDownCapture = (e) => { if (e.key === "Tab") modality = "keyboard"; };
+    const keyboardFocused = () => modality === "keyboard";
+    const NAV_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"]);
+
     const onKey = (e) => {
       const t = e.target;
       if (!t) return;
+      // A control that already handled this key (EQ knob arrows, waveform
+      // seek) must not ALSO move the crossfader / volume.
+      if (e.defaultPrevented) return;
+      // Browser / OS chords (Ctrl+C copy, Cmd+S, Alt+…) are never shortcuts.
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       const tag = (t.tagName || "").toLowerCase();
-      if (tag === "input" || tag === "textarea" || tag === "select" || t.isContentEditable) {
+      const inputType = tag === "input" ? (t.type || "text").toLowerCase() : null;
+      const isRangeOrSelect = inputType === "range" || tag === "select";
+      if (isRangeOrSelect) {
+        // The control keeps its own navigation keys. Everything else (Space,
+        // pad letters, cue digits, S / C / M) stays a global shortcut once the
+        // user has touched it with the pointer — otherwise every slider drag
+        // silently killed the keyboard until they clicked elsewhere.
+        if (NAV_KEYS.has(e.key) || keyboardFocused(t)) return;
+      } else if (tag === "input" || tag === "textarea" || t.isContentEditable) {
         return;
       }
       const focused = focusedRef.current;
@@ -529,10 +577,14 @@ export default function App() {
       }
 
       if (e.key === " " && !e.repeat) {
+        if (tag === "button") {
+          // Tabbed to a button: Space must activate THAT button (WCAG 2.1.1).
+          if (keyboardFocused(t)) return;
+          // Clicked a button with the mouse: Space is still Play/Pause. Blur
+          // first or the browser also synthesizes a click on keyup.
+          if (typeof t.blur === "function") t.blur();
+        }
         e.preventDefault();
-        // If a button is focused (e.g. user just clicked PLAY), blur it.
-        // Otherwise browser synthesizes a click on keyup → double-trigger.
-        if (tag === "button" && typeof t.blur === "function") t.blur();
         ownRef?.current?.togglePlay?.();
         return;
       }
@@ -611,16 +663,12 @@ export default function App() {
       }
     };
     const onKeyUp = (e) => {
-      const t = e.target;
-      if (t) {
-        const tag = (t.tagName || "").toLowerCase();
-        if (tag === "input" || tag === "textarea" || tag === "select" || t.isContentEditable) {
-          return;
-        }
-      }
       // R18 T5 — release on the deck captured at keydown, not the deck that
       // happens to be focused now. Without this, holding NUDGE on Deck A
       // then clicking Deck B mid-hold and releasing left Deck A pitch-bent.
+      // Never gated on the event target: a hold that started on the page and
+      // ends with a slider under the pointer must still release, or the bend
+      // sticks.
       if (e.key === "," || e.key === ".") {
         releaseHold(e.code);
       }
@@ -638,10 +686,14 @@ export default function App() {
     window.addEventListener("keydown", onKey);
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("blur", onBlur);
+    window.addEventListener("pointerdown", onPointerDownAny, true);
+    window.addEventListener("keydown", onKeyDownCapture, true);
     return () => {
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
+      window.removeEventListener("pointerdown", onPointerDownAny, true);
+      window.removeEventListener("keydown", onKeyDownCapture, true);
     };
   }, []);
 
@@ -973,19 +1025,27 @@ export default function App() {
     [applyMidiCc]
   );
 
+  const midiEnablingRef = useRef(false);
   const onEnableMidi = async () => {
     if (!MIDI_SUPPORTED) {
       setMidiError("Web MIDI not supported.");
       return;
     }
+    // A double-click would subscribe twice (every CC applied twice, the
+    // first unsubscribe lost). One in-flight request at a time.
+    if (midiEnablingRef.current || midiUnsubRef.current) return;
+    midiEnablingRef.current = true;
     try {
       await ensureMasterCtx();
       const unsub = await enableMidi(onMidiMessage);
+      if (!mountedRef.current) { try { unsub?.(); } catch {} return; }
       midiUnsubRef.current = unsub;
       setMidiEnabled(true);
       setMidiError("");
     } catch (err) {
       setMidiError(err.message || String(err));
+    } finally {
+      midiEnablingRef.current = false;
     }
   };
 
@@ -1024,6 +1084,32 @@ export default function App() {
   // ── W1.5 — session crate ──
   // Decode a picked/dropped file once and add it as a crate entry. The decoded
   // AudioBuffer is stashed in crateBuffersRef (off render data). Rejects on a
+  // Analyse a crate entry in the background so the BPM / key columns read
+  // as something, not "—". Result is dropped if the entry was removed
+  // meanwhile. Same detectors the decks use.
+  const analyseCrateEntry = useCallback(async (id, audioBuf) => {
+    try {
+      const [bpm, key] = await Promise.all([
+        detectBpm(audioBuf, { minBpm: 60, maxBpm: 200 }).catch(() => null),
+        detectKey(audioBuf).catch(() => null),
+      ]);
+      if (!mountedRef.current || !crateBuffersRef.current.has(id)) return;
+      setCrate((c) =>
+        c.map((e) =>
+          e.id === id
+            ? {
+                ...e,
+                bpm: bpm && bpm.confidence > 0 ? bpm.bpm : e.bpm,
+                camelot: key && key.confidence > 0.3 ? key.camelot : e.camelot,
+              }
+            : e
+        )
+      );
+    } catch {
+      /* analysis is best-effort */
+    }
+  }, []);
+
   // decode failure so Crate.jsx can surface an inline error. In memory only.
   const onCrateAdd = useCallback(
     async (file) => {
@@ -1035,8 +1121,9 @@ export default function App() {
       // it without depending on `crate` state (keeps the load buttons stable).
       crateBuffersRef.current.set(id, { buffer: audioBuf, name: file.name });
       setCrate((c) => [...c, { id, name: file.name, bpm: null, camelot: null }]);
+      analyseCrateEntry(id, audioBuf);
     },
-    [ensureMasterCtx]
+    [ensureMasterCtx, analyseCrateEntry]
   );
 
   // Remove one entry — drop the buffer reference so it can be GC'd. A deck
@@ -1077,7 +1164,8 @@ export default function App() {
     const id = ++crateIdRef.current;
     crateBuffersRef.current.set(id, { buffer, name });
     setCrate((c) => [...c, { id, name, bpm: null, camelot: null }]);
-  }, []);
+    analyseCrateEntry(id, buffer);
+  }, [analyseCrateEntry]);
 
   const onVoxToPad = useCallback((padIndex, buffer, name) => {
     samplePadRef.current?.adoptBuffer?.(padIndex, buffer, name);
@@ -1133,6 +1221,9 @@ export default function App() {
 
   // ── Cleanup ──
   useEffect(() => {
+    // StrictMode (dev) runs this cleanup once and re-mounts; the flag must
+    // come back up or RECORD is inert under `npm run dev`.
+    mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       crateBuffersRef.current.clear();
@@ -1164,7 +1255,10 @@ export default function App() {
           "linear-gradient(160deg, #070a14 0%, #0d1225 30%, #0f0a20 70%, #080c18 100%)",
         color: "#ccd6f6",
         fontFamily: "'Exo 2', sans-serif",
-        overflow: "auto",
+        // `clip`, not `auto`: `auto` turned this shell into a (non-scrolling)
+        // scroll container, which silently captured every `position: sticky`
+        // descendant — the mobile crossfader could never pin to the viewport.
+        overflowX: "clip",
       }}
     >
       <div
@@ -1329,6 +1423,7 @@ export default function App() {
           outputNodeRef={masterCompressorRef}
           recordTapRef={recordTapRef}
           workletReady={workletReady}
+          workletError={workletError}
           effectiveBpmRef={effectiveBpmRef}
         />
 
@@ -1343,6 +1438,7 @@ export default function App() {
         <VoxRecorder
           audioCtxRef={audioCtxRef}
           masterCompressorRef={masterCompressorRef}
+          recordTapRef={recordTapRef}
           ensureMasterCtx={ensureMasterCtx}
           onSendToDeck={onVoxToDeck}
           onSendToCrate={onVoxToCrate}

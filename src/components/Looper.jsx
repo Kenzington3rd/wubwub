@@ -29,6 +29,7 @@ export default function Looper({
   outputNodeRef,
   recordTapRef,
   workletReady,
+  workletError = null,
   effectiveBpmRef,
 }) {
   const [slots, setSlots] = useState(() =>
@@ -276,10 +277,15 @@ export default function Looper({
         >
           LOOPER
         </h3>
-        <span style={{ fontSize: 10, color: "#8892b0" }}>
+        <span
+          role={workletError ? "alert" : undefined}
+          style={{ fontSize: 10, color: workletError ? "#f87171" : "#8892b0" }}
+        >
           {workletReady
-            ? "Captures the mix pre-limiter, sized from bars × BPM when you press Capture"
-            : "Initializing audio worklet…"}
+            ? "Captures the mix pre-limiter, sized from bars × the playing deck's tempo when you press Capture"
+            : workletError
+              ? "Looper unavailable — this browser could not start the audio worklet. Try Chrome, Edge or the desktop app."
+              : "Initializing audio worklet…"}
         </span>
       </div>
       <div

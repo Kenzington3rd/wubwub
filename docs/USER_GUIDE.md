@@ -24,14 +24,15 @@ ever leaves your device.
 |---|---|
 | Play / Pause / Stop | Transport. Stop resets to the start. |
 | Loop | When lit, the track repeats. The waveform border goes dashed. |
-| Waveform | Live view. **Click anywhere on it to jump** to that point. Or focus it with `Tab` and seek with the keyboard (see Keyboard shortcuts). |
-| VOL / SPD / FLT | Volume, playback speed (0.5×–2.0×), low-pass filter sweep. |
-| LOW / MID / HIGH | 3-band EQ knobs — drag up/down. ±12 dB. |
+| Waveform | The track's overview (bright behind the playhead, dim ahead) with the live scope on top. **Click anywhere on it to jump** to that point. Or focus it with `Tab` and seek with the keyboard (see Keyboard shortcuts). |
+| VOL / SPD / FLT | Volume, playback speed (0.5×–2.0×), low-pass filter sweep. FLT is logarithmic — the first half of the slider covers 20 Hz–630 Hz, so the musical range is easy to hit. **Double-click any slider to reset it** (SPD → 1.0×, FLT → open). |
+| LOW / MID / HIGH | 3-band EQ knobs — drag up/down, or focus and use ↑/↓ (PageUp/PageDown for big steps). ±12 dB, read out in dB. **Double-click a knob to reset** it to 0. |
 | KILL (under each EQ knob) | One-tap band kill — silences that band without moving the knob; tap again to restore the exact knob value. The bass-swap button. |
-| TAP | Tap in time with the music 4+ times to set BPM by ear. |
-| AUTO | Auto-detects BPM **and** musical key from the loaded track. |
+| Tempo readout | Shows the **effective** tempo (detected BPM × speed), with the track's own BPM in brackets while the speed is off 1.0×. Dim until a tempo has been measured. |
+| TAP | Tap in time with the music 4+ times to set BPM by ear. Pause for 2 seconds and the next tap starts a fresh count. |
+| AUTO | Re-runs BPM **and** key detection. Both already run automatically when a track loads; if the detector can't find a clear beat (ambient, spoken word, a pad), the deck keeps the default 128 and says so — TAP to set it by ear. |
 | ÷2 / ×2 | Halve or double the BPM — fixes half-time / double-time detection. |
-| SYNC | One-tap tempo match — sets this deck's speed to land on the other deck's BPM. |
+| SYNC | One-tap tempo match — sets this deck's speed so its effective BPM lands on the other playing deck's. Pressing it again changes nothing (it does not keep compounding); it does nothing if no other deck has a track. |
 | NUDGE − / NUDGE + | **Hold** to momentarily bend the pitch ±4% — slide a track into phase by ear. Releasing returns to your set speed; the speed slider is untouched. |
 | Camelot badge | After AUTO, shows the detected key as a Camelot code (e.g. 8B). |
 | mix → … | Next to the badge: the three harmonically compatible keys to mix into (relative key, +1, −1). |
@@ -102,7 +103,8 @@ row (C wraps below at mid widths; on mobile everything stacks).
 
 With three decks, **SYNC** targets the *dominant playing* deck — the other
 deck that's currently audible loudest through the crossfader. If nothing else
-is playing, it falls back to any deck with a track loaded.
+is playing, it falls back to any deck with a track loaded. The **Looper**
+measures its bar lengths from that same deck's effective tempo.
 
 ## Keylock (experimental)
 
@@ -146,8 +148,10 @@ indicator), so engage it on a downbeat for the tightest feel.
 
 ## Crossfader & assign
 
-The crossfader is still a two-ended control. Each deck header carries a small
-3-position **assign** switch — `A · — · B` — that decides how that deck
+The crossfader is still a two-ended control — **A at the top, B at the bottom**
+on desktop; A left, B right on a phone, where it stays pinned to the bottom of
+the screen while you scroll the decks. Double-click it to snap back to centre.
+Each deck header carries a small 3-position **assign** switch — `A · — · B` — that decides how that deck
 relates to it:
 
 - **A** — the deck follows the crossfader's A side (fades out as you push right).
@@ -168,8 +172,8 @@ The dropdown under the fader picks the curve:
 ## Looper
 
 Four slots. Pick a bar count (4 / 8 / 16); **Capture** grabs a fixed-length
-window of whatever is playing, sized from bars × BPM at the moment you press
-it. Because it's a BPM snapshot, the captured loop won't be exactly N bars if
+window of whatever is playing, sized from bars × the playing deck's effective
+BPM (the loudest deck through the crossfader) at the moment you press it. Because it's a BPM snapshot, the captured loop won't be exactly N bars if
 the tempo drifts afterward. Click **Capture**, then **Play** to loop it. While
 a capture is running that slot's button shows "…" and ignores further presses;
 the rest of the looper stays usable. The volume slider sets the loop's level.
@@ -179,8 +183,10 @@ is no click. Stop and play leave the volume slider's setting unchanged.
 
 ## Sample pad
 
-Eight pads. Drag an audio file onto a pad (or click **+ Load**). Trigger pads by
-clicking, or with the keys `Q W E R` (top row) and `A S D F` (bottom row).
+Eight pads. Drag an audio file onto a pad (it lights up as you hover) or click
+**+ Load**. Trigger pads by clicking, or with the keys `Q W E R` (top row) and
+`A S D F` (bottom row). A pad glows while it is sounding; reloading or clearing
+a pad stops anything it is still playing.
 
 ## Session crate
 
@@ -206,13 +212,17 @@ The **VOX** panel records your own voice — for singing the lyrical parts of a
 remix, drops, or tags — entirely on your device.
 
 1. **ARM MIC** — your browser asks for microphone permission once.
-2. **RECORD / STOP** — capture a take. Constraints are tuned for music (no
-   echo cancellation or noise suppression chewing up your vocal).
+2. **RECORD / STOP** — capture a take; a running `● REC m:ss` timer shows
+   how long it is. Constraints are tuned for music (no echo cancellation or
+   noise suppression chewing up your vocal).
 3. **PREVIEW** the take, then send it: **→ A / → B / → C** puts it on a deck
    (where you can speed it up, EQ it, and mix it like any track), **→ CRATE**
    shelves it, **→ PAD** assigns it to a sample pad for one-shot triggering.
+   The panel confirms each send ("Loaded on deck B", "Sent to sample pad 3").
 4. **MONITOR** (optional) lets you hear the mic through the output —
-   headphones strongly recommended; open speakers will feed back.
+   headphones strongly recommended; open speakers will feed back. Monitored
+   mic and previews go into the mix recorder (both Clean and Radio) and into
+   looper captures, so a live vocal over the mix ends up in the recording.
 
 Takes live in memory only — they are never saved or uploaded, and they vanish
 when you close the tab (send a take to a deck and record your mix if you want
@@ -253,13 +263,26 @@ alongside the audio file — same base name, `.cue.txt` extension (e.g.
 
 ### Clip meter
 
-The **CLIP** dot in the master bar lights red whenever the master signal is
-clipping (peaking too hot). It's live whenever audio is playing, not only while
+The **CLIP** dot in the master bar lights red whenever the summed deck signal
+is clipping (peaking too hot) **before** the safety limiter — so it warns you
+when a Clean recording would clip, even though the limiter is catching it on
+the way to your speakers. It's live whenever audio is playing, not only while
 recording. If it lights up, pull down a deck or the master volume.
+
+If you try to close or reload the page while a recording is running, the
+browser asks you to confirm first, so a stray `Ctrl+R` can't throw a set away.
 
 ## Keyboard shortcuts
 
-Click a deck first to "focus" it (it gets a brighter glow).
+Click a deck first to "focus" it (it gets a brighter glow). Tabbing into any
+of a deck's controls focuses it too.
+
+The shortcuts follow how you got there. After you **click** a slider, knob or
+select with the mouse, `Space` and the arrow keys still drive the deck — you
+never have to click empty space first. After you **Tab** to a button, `Space`
+and `Enter` press that button, as they do everywhere else. Shortcuts with
+`Ctrl` / `Cmd` / `Alt` held are left to the browser (so `Ctrl+C` still
+copies).
 
 | Key | Action |
 |---|---|
@@ -275,8 +298,9 @@ Click a deck first to "focus" it (it gets a brighter glow).
 | `Q W E R` / `A S D F` | Trigger sample pads 1–8 |
 
 `S` does double duty: with a deck focused it syncs that deck; with no deck
-focused it triggers sample pad 6. Click empty space to un-focus if you want the
-pad. The other pad keys always trigger their pad.
+focused it triggers sample pad 6. Press `Tab` out of the decks (or press `S`
+before you have clicked a deck) if you want the pad. The other pad keys always
+trigger their pad.
 
 ### Seeking the waveform by keyboard
 
@@ -351,9 +375,15 @@ files that ever leave are the mix recordings *you* choose to download.
 - **No sound?** Browsers block audio until you interact — click Play or any
   control once to unlock it.
 - **BPM looks wrong?** Use ÷2 / ×2 — auto-detect often picks half/double tempo on
-  syncopated genres.
+  syncopated genres. Remember the big number is the *effective* tempo (BPM ×
+  speed); the track's own BPM is in brackets while the speed is off 1.0×.
 - **Looper says "Initializing audio worklet…"** — interact with the app once
-  (load a track, click anything) to start the audio engine.
+  (load a track, click anything) to start the audio engine. If it instead says
+  **"Looper unavailable"**, the browser refused to start the audio worklet —
+  try a current Chromium, Firefox or Safari; the decks still work.
+- **Tempo shows 128 with a "No clear beat found" note** — the detector could
+  not find a steady pulse in that track. TAP the tempo in by ear, or ÷2 / ×2 if
+  a detected value is off by an octave.
 - **MIDI panel says "not supported"** — use Chrome, Edge, or Opera; Firefox/Safari
   don't ship Web MIDI.
 - **State lost on reload?** Cues, loops, and MIDI maps are intentionally

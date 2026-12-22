@@ -18,16 +18,20 @@ import { viteSingleFile } from "vite-plugin-singlefile";
 // tightening only has to change once.
 const CSP_CONTENT =
   "default-src 'self'; " +
-  "script-src 'self' 'unsafe-inline'; " +
+  // `blob: data:` are REQUIRED on script-src: AudioWorklet modules load
+  // through it. `file://` (the single-file build) can only load a `data:`
+  // worklet URL; http(s) and the desktop scheme load `blob:`. Dropping either
+  // silently disables the looper and KEYLOCK in that build mode.
+  "script-src 'self' 'unsafe-inline' blob: data:; " +
   "style-src 'self' 'unsafe-inline'; " +
   "img-src 'self' data: blob:; " +
   "font-src 'self' data:; " +
   "media-src 'self' blob:; " +
-  // `worker-src 'self' blob:` — the `blob:` is REQUIRED. The looper
-  // AudioWorklet is registered from a Blob URL (see src/App.jsx: the
-  // worklet source is imported `?raw`, wrapped in a Blob, and
-  // `URL.createObjectURL`'d into `audioWorklet.addModule`). Dropping
-  // `blob:` here silently breaks the looper in every build mode.
+  // `worker-src 'self' blob:` covers Worker / SharedWorker / ServiceWorker.
+  // NOTE: AudioWorklet module fetches are governed by `script-src`, not this
+  // directive — which is why `script-src` above carries `blob: data:` (the
+  // looper + KEYLOCK worklets are registered from in-memory sources; see
+  // src/worklets/registerWorklet.js for the measured origin × URL matrix).
   "worker-src 'self' blob:; " +
   "connect-src 'none'; " +
   "frame-src 'none'; " +

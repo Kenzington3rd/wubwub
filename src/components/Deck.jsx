@@ -17,6 +17,8 @@ import { buildDeckChain, disconnectChain } from "../audio/chain.js";
 // W3.1 — KEYLOCK time-stretch worklet. Same delivery contract as the looper
 // worklet: `?raw` source, Blob-URL registration, never a static path.
 import stretchWorkletSrc from "../worklets/stretch-worklet.js?raw";
+import { registerWorkletSource } from "../worklets/registerWorklet.js";
+import { SAMPLE_PAD_KEYS } from "../data.js";
 import { encodeWav, sliceBuffer } from "../audio/wavEncode.js";
 import { renderIsolated } from "../audio/isolationRender.js";
 import { downloadBlob } from "../audio/recorder.js";
@@ -51,6 +53,17 @@ const SR_ONLY = {
 // BiquadFilter gain param accepts values past the UI range.
 const EQ_KILL_DB = -26;
 
+// Tempo shown for an empty / unanalysed deck, and the fallback when detection
+// cannot find a beat.
+const DEFAULT_BPM = 128;
+// TAP: a silence longer than this starts a fresh tap sequence.
+const TAP_RESET_MS = 2000;
+// Auto-detect results below this confidence are not applied (silence / DC
+// score 0, a bare noise burst ~0.09, the generated kick fixtures > 0.95).
+const AUTO_BPM_MIN_CONFIDENCE = 0.12;
+// Effective tempo readout: whole number when it is one, else one decimal.
+const formatBpm = (v) => (Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : v.toFixed(1));
+
 // W3.1 — one stretch-worklet module registration per AudioContext, shared by
 // all three decks. Keyed by ctx so a rebuilt context re-registers cleanly.
 const stretchModulePromises = new WeakMap();
@@ -60,18 +73,12 @@ function ensureStretchModule(ctx) {
     stretchModulePromises.set(
       ctx,
       (async () => {
-        let url = null;
         try {
-          url = URL.createObjectURL(
-            new Blob([stretchWorkletSrc], { type: "text/javascript" })
-          );
-          await ctx.audioWorklet.addModule(url);
+          await registerWorkletSource(ctx, stretchWorkletSrc);
           return true;
         } catch (err) {
           console.warn("Stretch worklet failed to load — KEYLOCK unavailable.", err);
           return false;
-        } finally {
-          if (url) { try { URL.revokeObjectURL(url); } catch {} }
         }
       })()
     );
@@ -219,6 +226,9 @@ const Deck = forwardRef(function Deck(
   // writes the same {bpm} number into the visible UI but must NOT announce,
   // so the live region is separate from the always-present BPM display.
   const [bpmAnnounce, setBpmAnnounce] = useState("");
+  // Visible, transient note under the tempo when detection had nothing to
+  // say ("no clear beat") — the SR live region alone is invisible to most.
+  const [bpmHint, setBpmHint] = useState("");
   const [detectedKey, setDetectedKey] = useState(null);
   const [effects, setEffects] = useState({
     reverb: { on: false, mix: 0.3, size: 2.0 },
@@ -321,6 +331,17 @@ const Deck = forwardRef(function Deck(
   const [bite, setBite] = useState({ in: null, out: null });
   const [bitePreviewing, setBitePreviewing] = useState(false);
   const [bitePad, setBitePad] = useState(0);
+  // Transient confirmation after a bite is sent somewhere ("Sent to pad 3").
+  // Without it a send is invisible: the row doesn't change and the pad is
+  // off-screen.
+  const [biteNotice, setBiteNotice] = useState("");
+  const biteNoticeTimerRef = useRef(null);
+  const flashBiteNotice = useCallback((text) => {
+    setBiteNotice(text);
+    clearTimeout(biteNoticeTimerRef.current);
+    biteNoticeTimerRef.current = setTimeout(() => setBiteNotice(""), 2500);
+  }, []);
+  useEffect(() => () => clearTimeout(biteNoticeTimerRef.current), []);
   const biteRegionRef = useRef({ in: null, out: null });
   const bitePreviewSourceRef = useRef(null);
   const biteCountRef = useRef(0);
@@ -363,12 +384,36 @@ const Deck = forwardRef(function Deck(
   // programmatic / MIDI double-fire could schedule two overlapping automation
   // envelopes and leak a wobble oscillator. This ref guards synchronously.
   const bassDropRunningRef = useRef(false);
+  // Last EQ band values actually scheduled — lets the EQ effect re-apply only
+  // the band that changed while a bass drop owns the LOW automation.
+  const eqAppliedRef = useRef({ low: 0, mid: 0, high: 0 });
+  // Bumped by resetTrack when a new buffer is adopted; the effect below runs
+  // BPM + key detection on it.
+  const [analyseEpoch, setAnalyseEpoch] = useState(0);
 
   // Keep refs in sync
   useEffect(() => { speedRef.current = speed; }, [speed]);
   useEffect(() => {
     isLoopingRef.current = isLooping;
     if (sourceRef.current) sourceRef.current.loop = isLooping;
+    // The VARI timeline is `(now - startTime) * rate`, wrapped by `% d` only
+    // while looping. Once the track has wrapped at least once, elapsed > d,
+    // so turning Loop OFF would pin the readout at the end (and a pause
+    // would store offset = d) while the source keeps sounding to the end of
+    // its current pass. Re-anchor startTime from the live position so the
+    // un-looped timeline continues from where the audio actually is.
+    const ctx = audioCtxRef.current;
+    if (ctx && isPlayingRef.current && playModeRef.current !== "keylock") {
+      const d = durationRef.current;
+      const effRate = clamp(speedRef.current + (bendRef?.current || 0), 0.5, 2.0);
+      const elapsed = (ctx.currentTime - startTimeRef.current) * effRate;
+      if (d > 0 && Number.isFinite(elapsed) && elapsed > d) {
+        const pos = ((elapsed % d) + d) % d;
+        startTimeRef.current = ctx.currentTime - pos / effRate;
+        currentTimeRef.current = pos;
+        setCurrentTime(pos);
+      }
+    }
     // W3.1 — in KEYLOCK the worklet owns the wrap (it reports `looped` /
     // `ended`), so it must hear the toggle. A held roll owns the loop region
     // until release; endRoll restores the whole-track state from the ref.
@@ -473,10 +518,15 @@ const Deck = forwardRef(function Deck(
     const mid = eqKills.mid ? EQ_KILL_DB : eq.mid;
     const high = eqKills.high ? EQ_KILL_DB : eq.high;
     if (bassDropRunningRef.current) {
-      reapplyParamThroughAutomation(chain.eqLow.gain, low, ctx, 0.02);
-      reapplyParamThroughAutomation(chain.eqMid.gain, mid, ctx, 0.02);
-      reapplyParamThroughAutomation(chain.eqHigh.gain, high, ctx, 0.02);
+      // Only the band that moved is re-applied through the automation —
+      // touching MID or HIGH must not cancel the drop's LOW ramp set.
+      const prev = eqAppliedRef.current;
+      if (prev.low !== low) reapplyParamThroughAutomation(chain.eqLow.gain, low, ctx, 0.02);
+      if (prev.mid !== mid) reapplyParamThroughAutomation(chain.eqMid.gain, mid, ctx, 0.02);
+      if (prev.high !== high) reapplyParamThroughAutomation(chain.eqHigh.gain, high, ctx, 0.02);
+      eqAppliedRef.current = { low, mid, high };
     } else {
+      eqAppliedRef.current = { low, mid, high };
       chain.eqLow.gain.setTargetAtTime(low, ctx.currentTime, 0.02);
       chain.eqMid.gain.setTargetAtTime(mid, ctx.currentTime, 0.02);
       chain.eqHigh.gain.setTargetAtTime(high, ctx.currentTime, 0.02);
@@ -562,13 +612,18 @@ const Deck = forwardRef(function Deck(
       stopBitePreview();
       const bitePkg = await extractBite();
       if (!bitePkg) return;
-      if (where === "crate") onSendToCrate?.(bitePkg.buffer, bitePkg.name);
-      else if (where === "pad") onSendToPad?.(bitePad, bitePkg.buffer, bitePkg.name);
-      else if (where === "wav") {
+      if (where === "crate") {
+        onSendToCrate?.(bitePkg.buffer, bitePkg.name);
+        flashBiteNotice(`Sent to crate as "${bitePkg.name}"`);
+      } else if (where === "pad") {
+        onSendToPad?.(bitePad, bitePkg.buffer, bitePkg.name);
+        flashBiteNotice(`Sent to sample pad ${bitePad + 1} (${SAMPLE_PAD_KEYS[bitePad].toUpperCase()})`);
+      } else if (where === "wav") {
         downloadBlob(encodeWav(bitePkg.buffer), `${bitePkg.name.replace(/\s+/g, "-")}.wav`);
+        flashBiteNotice("WAV saved to your downloads");
       }
     },
-    [extractBite, onSendToCrate, onSendToPad, bitePad, stopBitePreview]
+    [extractBite, onSendToCrate, onSendToPad, bitePad, stopBitePreview, flashBiteNotice]
   );
 
   // ─── W3.5 — PUMP scheduler ───
@@ -1113,6 +1168,17 @@ const Deck = forwardRef(function Deck(
       setBpmConfidence(null);
       setDetectedKey(null);
       onKeyDetected?.(null);
+      // The previous track's tempo must not survive onto the new one (SYNC,
+      // ROLL, PUMP and looper capture all read it). Back to the default and
+      // forget any TAP history; detection below replaces it when it can.
+      setBpm(DEFAULT_BPM);
+      bpmRef.current = DEFAULT_BPM;
+      tapTimesRef.current = [];
+      setBpmHint("");
+      // Analyse on load — every DJ tool does; no one wants to press AUTO on
+      // every track. Runs after this render commits (see the effect on
+      // analyseEpoch) so it reads the adopted buffer. Eject (null) skips it.
+      if (audioBuf) setAnalyseEpoch((n) => n + 1);
       // W3.6 — a track change invalidates any pending bite region / preview.
       // stopBitePreview also disconnects the source; the inlined copy this
       // replaced only stopped it, leaving it attached to the chain until GC.
@@ -1246,20 +1312,22 @@ const Deck = forwardRef(function Deck(
       setCurrentTime(off);
     }
     stopAndDisconnectSource();
+    stopBitePreview();
     isPlayingRef.current = false;
     setIsPlaying(false);
     clearInterval(timeIntervalRef.current);
-  }, [audioCtxRef, stopAndDisconnectSource]);
+  }, [audioCtxRef, stopAndDisconnectSource, stopBitePreview]);
 
   const stop = useCallback(() => {
     stopAndDisconnectSource();
+    stopBitePreview();
     isPlayingRef.current = false;
     setIsPlaying(false);
     offsetRef.current = 0;
     currentTimeRef.current = 0;
     setCurrentTime(0);
     clearInterval(timeIntervalRef.current);
-  }, [stopAndDisconnectSource]);
+  }, [stopAndDisconnectSource, stopBitePreview]);
 
   const handleSeek = useCallback(
     (norm) => {
@@ -1588,13 +1656,17 @@ const Deck = forwardRef(function Deck(
     const lpfStart = Math.max(1, preset.lpfStart);
 
     chain.filter.frequency.cancelScheduledValues(now);
-    // LPF: 20k → lpfStart over the build. For non-wobble presets, recover to
-    // 20k over the drop window. For wobble, ramp directly to the LFO's
+    // The sweep starts from and recovers to the USER's cutoff (the FLT
+    // slider), never a hard-coded 20 kHz — otherwise a drop silently reset a
+    // filtered deck to wide open while the slider still showed the old value.
+    const userCutoff = Math.max(lpfStart, filterFreqRef.current || 20000);
+    // LPF: user cutoff → lpfStart over the build. For non-wobble presets,
+    // recover to the user cutoff over the drop window. For wobble, ramp directly to the LFO's
     // baseFreq at t2 — the recovery-to-20k then snap-to-baseFreq path
     // produced a ~50 ms chirp on every drop (P2, R16). Going straight to
     // baseFreq hands off cleanly to the LFO, which sums its depth onto the
     // filter param from t2 onwards.
-    safeRamp(chain.filter.frequency, 20000, lpfStart, now, t1, "exp");
+    safeRamp(chain.filter.frequency, userCutoff, lpfStart, now, t1, "exp");
     if (preset.wobble) {
       safeRamp(
         chain.filter.frequency,
@@ -1605,7 +1677,7 @@ const Deck = forwardRef(function Deck(
         "exp"
       );
     } else {
-      safeRamp(chain.filter.frequency, lpfStart, 20000, t1, t2, "exp");
+      safeRamp(chain.filter.frequency, lpfStart, userCutoff, t1, t2, "exp");
     }
 
     chain.eqLow.gain.cancelScheduledValues(now);
@@ -1690,7 +1762,13 @@ const Deck = forwardRef(function Deck(
   const tapBpm = async () => {
     await ensureMasterCtx();
     const now = Date.now();
-    const taps = tapTimesRef.current;
+    let taps = tapTimesRef.current;
+    // A gap longer than any musical beat means a new sequence — otherwise
+    // the pause is averaged in and the BPM collapses.
+    if (taps.length && now - taps[taps.length - 1] > TAP_RESET_MS) {
+      taps = [];
+      tapTimesRef.current = taps;
+    }
     taps.push(now);
     if (taps.length > 8) taps.shift();
     if (taps.length >= 2) {
@@ -1703,6 +1781,7 @@ const Deck = forwardRef(function Deck(
       if (avg > 0) {
         setBpm(clamp(Math.round(60000 / avg), 40, 220));
         setBpmConfidence(null);
+        setBpmHint("");
       }
     }
   };
@@ -1733,10 +1812,18 @@ const Deck = forwardRef(function Deck(
       // whole (now stale) result rather than applying it to a new buffer.
       if (bufferRef.current !== bufferAtStart) return;
       let applied = false;
-      if (bpmResult && bpmRef.current === bpmAtStart) {
+      // Silence, a DC offset or noise all produce a "result" with no beat
+      // behind it (confidence ≈ 0 — a bare noise burst measures ~0.09).
+      // Applying it would stamp a random tempo on the deck; keep the
+      // default and tell the DJ to TAP instead.
+      const confident = !!bpmResult && bpmResult.confidence >= AUTO_BPM_MIN_CONFIDENCE;
+      if (confident && bpmRef.current === bpmAtStart) {
         setBpm(bpmResult.bpm);
         setBpmConfidence(bpmResult.confidence);
+        setBpmHint("");
         applied = true;
+      } else if (bpmResult && !confident && bpmRef.current === bpmAtStart) {
+        setBpmHint(`No clear beat found — tempo kept at ${bpmRef.current}. TAP to set it.`);
       }
       let announcedKey = null;
       if (keyResult && keyResult.confidence > 0.3) {
@@ -1751,6 +1838,8 @@ const Deck = forwardRef(function Deck(
           `Detected ${bpmResult.bpm} BPM` +
             (announcedKey ? `, key ${announcedKey.camelot}` : "")
         );
+      } else if (bpmResult && !confident) {
+        setBpmAnnounce(`No clear beat found; tempo kept at ${bpmRef.current}. Use TAP to set it.`);
       } else if (bpmResult) {
         setBpmAnnounce("Auto-detect complete; manual BPM kept");
       }
@@ -1761,6 +1850,14 @@ const Deck = forwardRef(function Deck(
       setAutoBpmRunning(false);
     }
   };
+
+  // Auto-analyse the freshly adopted track (see resetTrack). runAutoBpm reads
+  // everything through refs, so calling the current render's copy is safe.
+  useEffect(() => {
+    if (analyseEpoch === 0 || !bufferRef.current) return;
+    runAutoBpm();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [analyseEpoch]);
 
   // ─── Cues ───
   const setCueAtCurrent = () => {
@@ -1847,9 +1944,14 @@ const Deck = forwardRef(function Deck(
       // W3.6 — expose the seek primitive (seconds). Used by tests and any
       // future external control; mirrors the waveform click-to-seek contract.
       seekTo: (sec) => seekTo(sec, { autoplay: isPlayingRef.current }),
-      syncTo: (otherBpm) => {
-        if (!otherBpm) return;
-        setSpeedState((s) => clamp(s * (otherBpm / Math.max(40, bpmRef.current)), 0.5, 2.0));
+      // SYNC sets the speed so this deck's effective tempo equals the
+      // source deck's effective tempo (App passes the source's
+      // getEffectiveBpm). It is idempotent — a second press lands on the
+      // same speed — and never compounds on the current speed.
+      syncTo: (otherEffectiveBpm) => {
+        if (!otherEffectiveBpm || !Number.isFinite(otherEffectiveBpm)) return;
+        const target = otherEffectiveBpm / Math.max(40, bpmRef.current);
+        setSpeedState(Math.round(clamp(target, 0.5, 2.0) * 1000) / 1000);
       },
       // P11 (R16) — momentary pitch-bend exposed for keyboard shortcuts.
       // Hold-to-bend semantics: caller fires startNudge on keydown, endNudge
@@ -1868,6 +1970,7 @@ const Deck = forwardRef(function Deck(
   return (
     <div
       onPointerDown={onFocus}
+      onFocusCapture={onFocus}
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
       onDrop={onDrop}
@@ -2036,7 +2139,8 @@ const Deck = forwardRef(function Deck(
           <button
             type="button"
             onClick={runAutoBpm}
-            disabled={!fileName || autoBpmRunning}
+            disabled={!fileName}
+            aria-disabled={autoBpmRunning || undefined}
             aria-busy={autoBpmRunning}
             title="Auto-detect BPM + key from track"
             aria-label={`Auto-detect BPM and key for deck ${id}`}
@@ -2106,16 +2210,53 @@ const Deck = forwardRef(function Deck(
           >
             ×2
           </button>
+        </div>
+      </div>
+
+      {/* Tempo / key row — its own line so the big number never wraps or
+          shoves the waveform down when AUTO finishes. */}
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 8,
+          flexWrap: "wrap",
+          minHeight: 22,
+          fontFamily: "'Exo 2', sans-serif",
+        }}
+      >
           {/* Always-present BPM / key display. No role="status" here: TAP
               writes into this region too, and a polite live region would
               announce on every rhythmic tap. Auto-detect completion is
               announced via the dedicated SR-only region below instead. */}
           <span
-            style={{ display: "flex", alignItems: "center", gap: 6 }}
+            style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}
           >
-            <span style={{ fontFamily: "'Exo 2', sans-serif", fontSize: 14, color, fontWeight: 700 }}>
-              {bpm} BPM
+            <span
+              style={{
+                fontFamily: "'Exo 2', sans-serif",
+                fontSize: 18,
+                fontWeight: 700,
+                whiteSpace: "nowrap",
+                fontVariantNumeric: "tabular-nums",
+                // The untouched default reads muted so it is not mistaken for
+                // a measurement; a tapped / detected tempo takes the accent.
+                color: bpmConfidence != null || bpm !== DEFAULT_BPM || !fileName ? color : "#8892b0",
+                opacity: fileName || bpm !== DEFAULT_BPM ? 1 : 0.6,
+              }}
+              title={
+                fileName
+                  ? `Playing tempo: track ${bpm} BPM × speed ${speed.toFixed(2)}${bpmConfidence == null && bpm === DEFAULT_BPM ? " (default — not measured; TAP or AUTO)" : ""}`
+                  : "No track loaded — default tempo (TAP still works)"
+              }
+            >
+              {formatBpm(bpm * speed)} BPM
             </span>
+            {fileName && Math.abs(speed - 1) > 0.0005 && (
+              <span style={{ fontSize: 9, color: "#8892b0", fontFamily: "'Exo 2', sans-serif" }}>
+                ({bpm})
+              </span>
+            )}
             {detectedKey && (
               <span
                 title={`Detected key: ${detectedKey.key} (Camelot ${detectedKey.camelot})`}
@@ -2163,7 +2304,11 @@ const Deck = forwardRef(function Deck(
           <span role="status" aria-live="polite" style={SR_ONLY}>
             {bpmAnnounce}
           </span>
-        </div>
+          {bpmHint && (
+            <span style={{ fontSize: 9, color: "#8892b0", fontFamily: "'Exo 2', sans-serif" }}>
+              {bpmHint}
+            </span>
+          )}
       </div>
 
       {/* File */}
@@ -2276,6 +2421,7 @@ const Deck = forwardRef(function Deck(
         durationRef={durationRef}
         cuesRef={cuesRef}
         biteRegionRef={biteRegionRef}
+        bufferRef={bufferRef}
         onSeek={fileName ? handleSeek : undefined}
         ariaLabel={`Seek position in deck ${id} track`}
       />
@@ -2285,6 +2431,64 @@ const Deck = forwardRef(function Deck(
         <span>{formatTime(currentTime)}</span>
         <span>{formatTime(duration)}</span>
       </div>
+      {/* Transport */}
+      <div style={{ display: "flex", justifyContent: "center", gap: 6 }} role="group" aria-label={`Deck ${id} transport`}>
+        {[
+          // X1 (R21) — `toggle: true` entries are real toggle controls and
+          // emit aria-pressed (Play tracks isPlaying, Loop tracks isLooping).
+          // `toggle: false` entries (Pause, Stop) are MOMENTARY actions per
+          // DESIGN_GUIDE §6 — they MUST NOT carry aria-pressed at all (a
+          // hardcoded "false" on every render incorrectly tells AT users the
+          // button is a toggle that happens to be off).
+          { icon: "play", action: play, active: isPlaying, toggle: true, label: "Play" },
+          { icon: "pause", action: pause, active: false, toggle: false, label: "Pause" },
+          { icon: "stop", action: stop, active: false, toggle: false, label: "Stop" },
+          { icon: "loop", action: () => setIsLooping((v) => !v), active: isLooping, toggle: true, label: "Loop" },
+        ].map((btn) => {
+          // X3 (R21) — gate transport on a loaded buffer just like SYNC / AUTO /
+          // ÷2 / ×2 / NUDGE / BASS DROP. Disabled palette matches the rest of
+          // the deck (text-muted #8892b0 + opacity 0.6 for label, opacity 0.4
+          // + cursor not-allowed for the whole button).
+          const disabled = !fileName;
+          // X1 — only attach aria-pressed for true toggles. Spreading a
+          // conditional object keeps the attribute off the rendered DOM when
+          // it shouldn't be there (vs passing `undefined`, which some testing
+          // matchers still treat as present).
+          const ariaPressedProps = btn.toggle ? { "aria-pressed": btn.active } : {};
+          return (
+            <button
+              key={btn.label}
+              type="button"
+              onClick={() => btn.action()}
+              disabled={disabled}
+              className={btn.active ? undefined : "wc-btn-hover"}
+              title={btn.label}
+              aria-label={`${btn.label} deck ${id}`}
+              {...ariaPressedProps}
+              style={{
+                width: 38,
+                minHeight: 38,
+                borderRadius: 10,
+                border: "none",
+                background: btn.active ? `${color}33` : "rgba(255,255,255,0.05)",
+                cursor: disabled ? "not-allowed" : "pointer",
+                boxShadow: btn.active ? `0 0 12px ${color}33` : "none",
+                opacity: disabled ? 0.4 : 1,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Icon
+                name={btn.icon}
+                size={18}
+                color={btn.active ? color : "#8892b0"}
+              />
+            </button>
+          );
+        })}
+      </div>
+
       <CuePanel
         cues={cues}
         color={color}
@@ -2403,70 +2607,18 @@ const Deck = forwardRef(function Deck(
                 setBite({ in: null, out: null });
               }}
               aria-label={`Clear the bite region on deck ${id}`}
-              style={biteBtnStyle(false, color, true)}
+              title="Clear the bite region"
+              style={{ ...biteBtnStyle(false, color, true), minWidth: 38 }}
             >
               ×
             </button>
           </>
         )}
-      </div>
-
-      {/* Transport */}
-      <div style={{ display: "flex", justifyContent: "center", gap: 6 }} role="group" aria-label={`Deck ${id} transport`}>
-        {[
-          // X1 (R21) — `toggle: true` entries are real toggle controls and
-          // emit aria-pressed (Play tracks isPlaying, Loop tracks isLooping).
-          // `toggle: false` entries (Pause, Stop) are MOMENTARY actions per
-          // DESIGN_GUIDE §6 — they MUST NOT carry aria-pressed at all (a
-          // hardcoded "false" on every render incorrectly tells AT users the
-          // button is a toggle that happens to be off).
-          { icon: "play", action: play, active: isPlaying, toggle: true, label: "Play" },
-          { icon: "pause", action: pause, active: false, toggle: false, label: "Pause" },
-          { icon: "stop", action: stop, active: false, toggle: false, label: "Stop" },
-          { icon: "loop", action: () => setIsLooping((v) => !v), active: isLooping, toggle: true, label: "Loop" },
-        ].map((btn) => {
-          // X3 (R21) — gate transport on a loaded buffer just like SYNC / AUTO /
-          // ÷2 / ×2 / NUDGE / BASS DROP. Disabled palette matches the rest of
-          // the deck (text-muted #8892b0 + opacity 0.6 for label, opacity 0.4
-          // + cursor not-allowed for the whole button).
-          const disabled = !fileName;
-          // X1 — only attach aria-pressed for true toggles. Spreading a
-          // conditional object keeps the attribute off the rendered DOM when
-          // it shouldn't be there (vs passing `undefined`, which some testing
-          // matchers still treat as present).
-          const ariaPressedProps = btn.toggle ? { "aria-pressed": btn.active } : {};
-          return (
-            <button
-              key={btn.label}
-              type="button"
-              onClick={() => btn.action()}
-              disabled={disabled}
-              className={btn.active ? undefined : "wc-btn-hover"}
-              title={btn.label}
-              aria-label={`${btn.label} deck ${id}`}
-              {...ariaPressedProps}
-              style={{
-                width: 38,
-                minHeight: 38,
-                borderRadius: 10,
-                border: "none",
-                background: btn.active ? `${color}33` : "rgba(255,255,255,0.05)",
-                cursor: disabled ? "not-allowed" : "pointer",
-                boxShadow: btn.active ? `0 0 12px ${color}33` : "none",
-                opacity: disabled ? 0.4 : 1,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <Icon
-                name={btn.icon}
-                size={18}
-                color={btn.active ? color : "#8892b0"}
-              />
-            </button>
-          );
-        })}
+        {biteNotice && (
+          <span role="status" style={{ fontSize: 10, color, fontFamily: "'Exo 2', sans-serif" }}>
+            {biteNotice}
+          </span>
+        )}
       </div>
 
       {/* W3.4 — momentary loop roll: hold to repeat the last N beats while
@@ -2493,6 +2645,23 @@ const Deck = forwardRef(function Deck(
               onPointerUp={endRoll}
               onPointerLeave={() => rollActive === beats && endRoll()}
               onPointerCancel={endRoll}
+              // Keyboard hold: Space / Enter down starts the roll, up releases
+              // it (same momentary semantics as the pointer path).
+              onKeyDown={(e) => {
+                if ((e.key === " " || e.key === "Enter") && !e.repeat) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  startRoll(beats);
+                }
+              }}
+              onKeyUp={(e) => {
+                if (e.key === " " || e.key === "Enter") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  endRoll();
+                }
+              }}
+              onBlur={() => rollActive === beats && endRoll()}
               aria-pressed={active}
               aria-label={`Hold to roll ${label} beat${beats === 1 ? "" : "s"} on deck ${id}`}
               title={`Hold: loop the last ${label} beat${beats === 1 ? "" : "s"}; release: resume the timeline`}
@@ -2610,8 +2779,10 @@ const Deck = forwardRef(function Deck(
       {/* Volume / Speed / Filter */}
       {[
         { label: "VOL", ariaLabel: `Deck ${id} volume`, value: volume, onChange: setVolumeState, min: 0, max: 1, step: 0.01, display: Math.round(volume * 100) },
-        { label: "SPD", ariaLabel: `Deck ${id} speed`, value: speed, onChange: (v) => setSpeedState(Math.round(v * 100) / 100), min: 0.5, max: 2.0, step: 0.01, display: `${speed.toFixed(2)}x` },
-        { label: "FLT", ariaLabel: `Deck ${id} filter frequency`, value: filterFreq, onChange: setFilterFreq, min: 60, max: 20000, step: 10, display: filterFreq >= 1000 ? (filterFreq / 1000).toFixed(1) + "k" : filterFreq },
+        { label: "SPD", ariaLabel: `Deck ${id} speed`, value: speed, onChange: (v) => setSpeedState(Math.round(v * 100) / 100), min: 0.5, max: 2.0, step: 0.01, display: `${speed.toFixed(2)}x`, resetValue: 1 },
+        // Logarithmic travel: the musical range (below ~2 kHz) is 10% of a
+        // linear 60–20 k slider; on a log slider it is the bottom half.
+        { label: "FLT", ariaLabel: `Deck ${id} filter frequency`, value: filterFreq, onChange: (v) => setFilterFreq(Math.round(v)), min: 60, max: 20000, step: 1, log: true, display: filterFreq >= 1000 ? (filterFreq / 1000).toFixed(1) + "k" : filterFreq, resetValue: 20000 },
       ].map((row) => (
         <div key={row.label} style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <span style={{ fontSize: 9, color: "#8892b0", textTransform: "uppercase", letterSpacing: 1, width: 32 }}>
@@ -2623,6 +2794,9 @@ const Deck = forwardRef(function Deck(
             min={row.min}
             max={row.max}
             step={row.step}
+            log={row.log}
+            resetValue={row.resetValue}
+            valueText={String(row.display)}
             color={color}
             ariaLabel={row.ariaLabel}
           />
@@ -2660,6 +2834,8 @@ const Deck = forwardRef(function Deck(
                 label={label}
                 ariaLabel={`${label} EQ on deck ${id}`}
                 color={color}
+                format={(v) => `${v > 0 ? "+" : ""}${(Math.round(v * 2) / 2).toFixed(1)} dB`}
+                resetValue={0}
               />
               {/* W3.3 — one-tap band kill. Toggling never moves the knob. */}
               <button
@@ -2786,7 +2962,8 @@ const Deck = forwardRef(function Deck(
         <button
           type="button"
           onClick={triggerBassDrop}
-          disabled={!fileName || bassDropActive}
+          disabled={!fileName}
+          aria-disabled={bassDropActive || undefined}
           aria-pressed={bassDropActive}
           aria-label={`Trigger bass drop on deck ${id}`}
           style={{
@@ -2844,6 +3021,8 @@ const Deck = forwardRef(function Deck(
           ariaLabel={`Pump depth on deck ${id}`}
           color={color}
           size={36}
+          format={(v) => `${Math.round(v * 100)}%`}
+          resetValue={0.6}
         />
       </div>
     </div>

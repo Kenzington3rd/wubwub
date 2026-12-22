@@ -16,6 +16,10 @@ export const test = base.extend({
     page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
     page.on("console", (m) => {
       if (m.type() === "error") errors.push(m.text());
+      // A worklet that fails to register is logged as a *warning* and the
+      // app degrades (looper disabled, KEYLOCK reverts to VARI). That is a
+      // broken product, not a soft failure — count it.
+      if (m.type() === "warning" && /worklet/i.test(m.text())) errors.push(m.text());
     });
     page[ERRORS] = errors;
 

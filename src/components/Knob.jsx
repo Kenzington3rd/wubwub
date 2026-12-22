@@ -14,6 +14,11 @@ export default function Knob({
   size = 52,
   format,
   disabled = false,
+  // Double-click restores this value (EQ → 0 dB, DEPTH → default). Omit for
+  // knobs with no meaningful default.
+  resetValue,
+  // Unit appended to the announced / displayed value, e.g. "dB".
+  unit,
 }) {
   const knobRef = useRef(null);
   const dragRef = useRef({ active: false, startY: 0, startVal: 0 });
@@ -40,40 +45,66 @@ export default function Knob({
   const handlePointerDown = (e) => {
     if (disabled) return;
     e.preventDefault();
-    dragRef.current = { active: true, startY: e.clientY, startVal: value };
+    const pointerId = e.pointerId;
+    dragRef.current = { active: true, startY: e.clientY, startVal: value, pointerId };
+    // Only THIS pointer drives the knob — a second finger on another knob
+    // must not cross-talk — and a cancelled pointer (touch scroll takeover,
+    // palm rejection) ends the drag like a release does.
     const onMove = (ev) => {
-      if (!dragRef.current.active) return;
+      if (!dragRef.current.active || ev.pointerId !== pointerId) return;
       const delta = (dragRef.current.startY - ev.clientY) * (range / 120);
       commit(dragRef.current.startVal + delta);
     };
-    const onUp = () => {
+    const onUp = (ev) => {
+      if (ev && ev.pointerId !== pointerId) return;
       dragRef.current.active = false;
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  };
+
+  const handleDoubleClick = () => {
+    if (disabled || resetValue == null) return;
+    commit(resetValue);
   };
 
   const handleKeyDown = (e) => {
     if (disabled) return;
+    const consume = () => {
+      e.preventDefault();
+      // The knob owns its arrow keys. Without this the window-level shortcut
+      // handler ALSO sees them and moves the crossfader / deck volume.
+      e.stopPropagation();
+    };
     switch (e.key) {
       case "ArrowUp":
       case "ArrowRight":
-        e.preventDefault();
+        consume();
         commit(value + step);
         break;
       case "ArrowDown":
       case "ArrowLeft":
-        e.preventDefault();
+        consume();
         commit(value - step);
         break;
+      case "PageUp":
+        consume();
+        commit(value + step * 10);
+        break;
+      case "PageDown":
+        consume();
+        commit(value - step * 10);
+        break;
       case "Home":
-        e.preventDefault();
+        consume();
         commit(min);
         break;
       case "End":
-        e.preventDefault();
+        consume();
         commit(max);
         break;
       default:
@@ -84,9 +115,7 @@ export default function Knob({
   const display =
     typeof format === "function"
       ? format(value)
-      : value > 0
-      ? `+${value}`
-      : `${value}`;
+      : (value > 0 ? `+${value}` : `${value}`) + (unit ? ` ${unit}` : "");
 
   return (
     <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 2 }}>
@@ -102,7 +131,9 @@ export default function Knob({
         aria-valuemax={max}
         aria-disabled={disabled || undefined}
         onPointerDown={handlePointerDown}
+        onDoubleClick={handleDoubleClick}
         onKeyDown={handleKeyDown}
+        title={resetValue != null && !disabled ? "Drag or use arrow keys · double-click to reset" : undefined}
         onPointerEnter={() => !disabled && setHover(true)}
         onPointerLeave={() => setHover(false)}
         style={{
