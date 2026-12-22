@@ -15,8 +15,13 @@ import { fileURLToPath } from "node:url";
 // Ceilings sit ABOVE current measured sizes with headroom: they absorb normal
 // growth but catch real regressions. Update deliberately, never to silence a
 // failure. Current (2026-05): main JS ~67 KB gzip, total precache ~265 KB.
-const MAIN_JS_GZIP_BUDGET_BYTES = 90 * 1024; // 90 KB — main entry chunk, gzipped
-const TOTAL_PRECACHE_BUDGET_BYTES = 400 * 1024; // 400 KB — everything in dist/
+// Raised 2026-12 (interaction-review batch): the W3 EDM batch, the third deck,
+// KEYLOCK and the desktop field fixes had already eaten the headroom (main JS
+// 87.4 KB, 97% of the old 90 KB), and the review fixes — waveform overview,
+// log filter, modality-aware shortcuts, pad / VOX feedback — add ~3.3 KB of
+// shipped behaviour. New ceilings keep ~20% headroom over 90.7 KB / 388 KB.
+const MAIN_JS_GZIP_BUDGET_BYTES = 110 * 1024; // 110 KB — main entry chunk, gzipped
+const TOTAL_PRECACHE_BUDGET_BYTES = 460 * 1024; // 460 KB — everything in dist/
 
 // --- Paths -------------------------------------------------------------------
 const ROOT = join(fileURLToPath(import.meta.url), "..", "..");

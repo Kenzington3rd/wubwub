@@ -103,10 +103,15 @@ so build size is a real product constraint. `npm run size` runs a production
 `vite build`, then `scripts/check-bundle-size.mjs` measures the build and fails
 (exit 1) when a budget is exceeded.
 
-| Check | Budget | Current (2026-05) |
+| Check | Budget | Current (2026-12) |
 |---|---|---|
-| Main JS bundle, gzipped (`dist/assets/*.js`) | 90 KB | ~65.5 KB |
-| Total `dist/` precache, raw (all PWA-precached assets) | 400 KB | ~284 KB |
+| Main JS bundle, gzipped (`dist/assets/*.js`) | 110 KB | ~90.7 KB |
+| Total `dist/` precache, raw (all PWA-precached assets) | 460 KB | ~388 KB |
+
+(Budgets were 90 KB / 400 KB from 2026-05, when main JS was ~65 KB. The W3
+EDM batch, the third deck, KEYLOCK and the desktop field fixes used that
+headroom; the 2026-12 interaction-review batch raised both ceilings to keep
+~20% headroom. The history is in the comment above the constants.)
 
 Budgets are constants at the top of `scripts/check-bundle-size.mjs`. They sit
 above current sizes with headroom to absorb normal growth while still catching
