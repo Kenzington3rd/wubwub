@@ -73,8 +73,9 @@ src/
 │   ├── Audiowide-Regular.woff2
 │   └── Exo2-Variable.woff2
 ├── worklets/
-│   ├── looper-worklet.js     # imported `?raw`, registered via Blob URL
-│   └── stretch-worklet.js    # streaming WSOLA time-stretch, same `?raw` + Blob URL contract
+│   ├── registerWorklet.js    # registerWorkletSource(): `?raw` source → blob:/data: URL (data: first on file://)
+│   ├── looper-worklet.js     # imported `?raw`, registered via registerWorkletSource
+│   └── stretch-worklet.js    # streaming WSOLA time-stretch, same `?raw` + registerWorkletSource contract
 └── components/
     ├── Knob.jsx
     ├── Slider.jsx
@@ -278,7 +279,7 @@ explain *why*.
 | Delay feedback | Clamped ≤ 0.9. Don't remove the clamp. |
 | Network calls | **NEVER** add `fetch`, `XHR`, `WebSocket`, `sendBeacon`. PWA service worker must not touch external origins. |
 | User file data | Files stay in `ArrayBuffer`/`AudioBuffer` in memory. Never persisted (no localStorage for user content), never transmitted. |
-| Worklet path | Looper worklet source is `src/worklets/looper-worklet.js`, imported `?raw` and registered via a Blob URL in `src/App.jsx`. `?raw` worklet sources (`src/worklets/*.js`) are minified at build time by the `minifyRawWorklets` plugin in `vite.config.js` (build only; still Blob-URL registered, only the string shrinks). Don't re-introduce a static `/worklets/…` path — the Blob-URL registration is required for `file://` and PWA-subpath builds. |
+| Worklet path | Worklet sources are `src/worklets/{looper,stretch}-worklet.js`, imported `?raw` and registered through `registerWorkletSource()` in `src/worklets/registerWorklet.js`, which wraps the string in an in-memory URL: `blob:` first on http(s)/`wavecraft://`, `data:` first on `file://` (a `blob:` URL from an opaque `file://` origin is refused by Chromium). The CSP `script-src` therefore **must** keep `blob:` and `data:` — `worker-src` does not govern `addModule`; dropping either silently kills the looper and KEYLOCK (`test/csp.test.js`, `test/registerWorklet.test.js`, `test-browser/app.spec.js > AudioWorklets register from file://`). `?raw` worklet sources are minified at build time by the `minifyRawWorklets` plugin in `vite.config.js` (build only; only the string shrinks). Don't re-introduce a static `/worklets/…` path — in-memory registration is required for `file://` and PWA-subpath builds. |
 | Single-file build | `vite-plugin-singlefile` and `vite-plugin-pwa` are mutually exclusive in the same build. Use `--mode single` to pick singlefile. |
 | Desktop shell | `electron/main.cjs` must keep danger-zone parity with the web build: session-level cancel of every non-`wavecraft://` request, **no** auto-updater / telemetry / crash reporter (an updater is an outbound request), and `nodeIntegration:false` + `contextIsolation:true` + `sandbox:true`. It must load via the secure custom scheme, never `loadFile()`/`file://` — that's what makes the page a secure context so VOX/`getUserMedia` works. Pinned by `test/desktop.test.js`. |
 
