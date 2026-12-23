@@ -1,9 +1,9 @@
 {
   "name": "wavecraft",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.4.0",
   "type": "module",
-  "description": "WAVECRAFT \u2014 Free, local-only, no-subscription DJ mixing app. Make music, not payments.",
+  "description": "WAVECRAFT — Free, local-only, no-subscription DJ mixing app. Make music, not payments.",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
@@ -46,7 +46,7 @@
   "build": {
     "appId": "com.wavecraft.app",
     "productName": "WAVECRAFT",
-    "copyright": "MIT \u2014 free, local-only. Nothing leaves your device.",
+    "copyright": "MIT — free, local-only. Nothing leaves your device.",
     "files": [
       "electron/**/*",
       "dist-single/index.html",

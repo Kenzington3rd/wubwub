@@ -87,6 +87,21 @@ jobs:
       - name: Install
         run: npm ci
 
+      - name: Stamp the release version into package.json
+        # electron-builder names the artifacts from package.json's version, so
+        # a tag of v1.4.0 must produce WAVECRAFT-1.4.0.*, not whatever version
+        # the checkout happens to carry. Not committed — it only affects this
+        # build. Skipped for a dispatch whose version isn't vX.Y.Z.
+        shell: bash
+        env:
+          VERSION: ${{ github.event.inputs.version || github.ref_name }}
+        run: |
+          if [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            npm version --no-git-tag-version --allow-same-version "${VERSION#v}"
+          else
+            echo "VERSION=$VERSION is not a vX.Y.Z tag; keeping package.json's version"
+          fi
+
       - name: Build desktop app
         # `build:desktop` runs build:single first, so the packaged bundle is
         # always current with the source in this commit.
@@ -121,6 +136,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ github.event.inputs.version || github.ref_name }}
         run: |
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            # Re-run for a release that already exists (e.g. rebuilt with a
+            # corrected version stamp): replace its files rather than fail.
+            # Files from the earlier build that this run did not produce are
+            # removed so the download list never shows two versions.
+            for old in $(gh release view "$VERSION" --json assets --jq '.assets[].name'); do
+              [ -e "release/$old" ] || gh release delete-asset "$VERSION" "$old" --yes
+            done
+            gh release upload "$VERSION" release/* --clobber
+            exit 0
+          fi
           gh release create "$VERSION" \
             release/* \
             --title "WAVECRAFT $VERSION" \
